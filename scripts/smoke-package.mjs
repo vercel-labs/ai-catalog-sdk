@@ -91,11 +91,11 @@ import * as core from ${JSON.stringify(pkg.name)};
 import { assertValidCatalog, CatalogParseError, CatalogValidationError, extensionKeys, implementedSpecRevision, parseCatalog } from ${JSON.stringify(pkg.name)};
 import { aiCatalogSchema, policyUrlsSchema } from ${JSON.stringify(`${pkg.name}/zod`)};
 import { aiCatalogJsonSchema } from ${JSON.stringify(`${pkg.name}/json-schema`)};
-import { discoverCatalog, loadCatalogFromEntry, canonicalizeJsonValueToBytes, checkCatalogEntry, checkCatalogEntryTrustManifest, checkCatalogSignature, checkDigest, checkTrustManifestSignature, createDigest, createCatalogSignaturePayload, createTrustManifestSignaturePayload, endorsesExtension, signTrustManifest } from ${JSON.stringify(pkg.name)};
+import { discoverCatalog, loadCatalogFromEntry, canonicalizeJsonValueToBytes, checkEntryEndorsements, checkEntryEndorsementWithKey, checkCatalogEndorsement, checkCatalogEndorsementWithKey, checkCatalogSignature, checkDigest, checkTrustManifestSignature, createDigest, createCatalogSignaturePayload, createTrustManifestSignaturePayload, endorsesExtension, signTrustManifest } from ${JSON.stringify(pkg.name)};
 import rawSchema from ${JSON.stringify(`${pkg.name}/schema/ai-catalog.schema.json`)} with { type: 'json' };
 
 const value = { specVersion: '0.9', entries: [] };
-for (const name of ['discoverCatalog', 'loadCatalogFromEntry', 'checkCatalogEntry', 'createDigest', 'endorsesExtension', 'signTrustManifest']) {
+for (const name of ['discoverCatalog', 'loadCatalogFromEntry', 'checkEntryEndorsements', 'checkEntryEndorsementWithKey', 'checkCatalogEndorsement', 'checkCatalogEndorsementWithKey', 'createDigest', 'endorsesExtension', 'signTrustManifest']) {
   assert.equal(typeof core[name], 'function');
 }
 for (const path of ['node', 'browser', 'discovery', 'verification']) {
@@ -187,7 +187,7 @@ const futureContentCatalog = {
 };
 assert.deepEqual(parseCatalog(futureContentCatalog), futureContentCatalog);
 assert.equal(aiCatalogSchema.safeParse(futureContentCatalog).success, true);
-const futureContentReport = await checkCatalogEntry(futureContentCatalog.entries[0]);
+const futureContentReport = await checkEntryEndorsements(futureContentCatalog.entries[0]);
 assert.equal(futureContentReport.status, 'checked');
 assert.deepEqual(futureContentReport.manifests.map(result => result.status), ['unsigned']);
 for (const futureFields of [{}, { futureEvidence: null }]) {
@@ -202,7 +202,7 @@ for (const futureFields of [{}, { futureEvidence: null }]) {
   assert.equal(aiCatalogSchema.safeParse(malformedCatalog).success, false);
 }
 assert.equal(aiCatalogJsonSchema.$id, rawSchema.$id);
-assert.equal(implementedSpecRevision.commit, '0fa6864998c04f9d6c88932423030b87c5b0bed5');
+assert.equal(implementedSpecRevision.commit, '4940f32f38142ca83327b4b0700477d172e29fa5');
 assert.equal(implementedSpecRevision.specVersion, '0.9');
 assert.equal(implementedSpecRevision.status, 'release-candidate');
 const decode = bytes => new TextDecoder().decode(bytes);
@@ -265,6 +265,55 @@ const bindingOptions = { publicKey, expectedAlgorithm: 'ES256' };
 assert.equal((await checkCatalogSignature(signedCatalog, bindingOptions)).status, 'valid');
 assertValidCatalog(signedCatalog);
 
+const catalogNow = Date.parse(signatureMetadata.issuedAt);
+const catalogOptions = { ...bindingOptions, nowMs: catalogNow, clockToleranceMs: 0 };
+function signCatalog(input) {
+  return {
+    ...input,
+    signature: { ...input.signature, jws: createJws({
+      payload: createCatalogSignaturePayload(input), typ: 'ai-catalog+jws',
+    }, 'detached') },
+  };
+}
+assert.deepEqual(await checkCatalogEndorsementWithKey(signedCatalog, catalogOptions), { status: 'passed' });
+assert.deepEqual(await checkCatalogEndorsement(signedCatalog, { nowMs: catalogNow }), {
+  status: 'profile_not_implemented', profile: signatureMetadata.profile,
+});
+assert.deepEqual(await checkCatalogEndorsementWithKey(value, catalogOptions), { status: 'unsigned' });
+const malformedRoot = await checkCatalogEndorsementWithKey({ ...signedCatalog, entries: [null] }, catalogOptions);
+assert.equal(malformedRoot.status, 'invalid_catalog');
+assert.ok(malformedRoot.error instanceof CatalogParseError);
+const invalidDeclaration = await checkCatalogEndorsementWithKey({
+  ...signedCatalog, signature: { ...signedCatalog.signature, issuedAt: 'yesterday' },
+}, catalogOptions);
+assert.equal(invalidDeclaration.status, 'invalid_catalog');
+assert.ok(invalidDeclaration.error instanceof CatalogValidationError);
+assert.ok(invalidDeclaration.error.issues.length > 0);
+assert.deepEqual(await checkCatalogEndorsementWithKey({
+  ...signedCatalog, future: 'changed after signing',
+}, catalogOptions), { status: 'invalid_signature' });
+assert.deepEqual(await checkCatalogEndorsementWithKey(signedCatalog, {
+  ...catalogOptions, nowMs: catalogNow - 1,
+}), { status: 'not_yet_valid' });
+const expiringCatalog = signCatalog({
+  ...catalogForSignature,
+  signature: { ...signatureMetadata, expiresAt: '2026-09-01T00:00:00Z' },
+});
+assert.deepEqual(await checkCatalogEndorsementWithKey(expiringCatalog, {
+  ...catalogOptions, nowMs: Date.parse(expiringCatalog.signature.expiresAt),
+}), { status: 'expired' });
+const nestedCatalog = signCatalog({
+  ...catalogForSignature,
+  host: { displayName: 'Another operator', identifier: 'did:example:another-operator' },
+  entries: [{ identifier: 'nested', type: 'application/json', data: null,
+    trustManifests: [{ contributor: 'did:example:other', signature: { ...signatureMetadata, jws: 'invalid' } }],
+  }],
+});
+assert.deepEqual(await checkCatalogEndorsementWithKey(nestedCatalog, catalogOptions), { status: 'passed' });
+assert.deepEqual(await checkCatalogEndorsementWithKey({
+  ...signedCatalog, signature: { ...signedCatalog.signature, jws: 'invalid' },
+}, catalogOptions), { status: 'invalid_jws' });
+
 const artifactBytes = new TextEncoder().encode('test');
 const entry = {
   identifier: 'urn:air:example.com:artifact:one',
@@ -284,7 +333,7 @@ for (const representation of ['compact', 'detached', 'flattened']) {
   );
   assert.equal(manifest.signature.jws.split('.')[1], '');
   assert.equal((await checkTrustManifestSignature(manifest, bindingOptions)).status, 'valid');
-  assert.equal((await checkCatalogEntryTrustManifest(entry, artifactBytes, manifest, bindingOptions)).status, 'passed');
+  assert.equal((await checkEntryEndorsementWithKey(entry, artifactBytes, manifest, bindingOptions)).status, 'passed');
   manifests.push(manifest);
 }
 const derived = await signTrustManifest({ contributor: 'did:example:alice', subjectSource: { entry } }, createJws, metadata);
@@ -325,7 +374,7 @@ assert.deepEqual({ ...selectedManifest.subject.extensionDigests }, {
   'com.example.null': 'sha256:' + createHash('sha256').update('null').digest('hex'),
 });
 assert.equal((await checkTrustManifestSignature(selectedManifest, bindingOptions)).status, 'valid');
-const selectedReport = await checkCatalogEntryTrustManifest(extensionEntry, artifactBytes, selectedManifest, bindingOptions);
+const selectedReport = await checkEntryEndorsementWithKey(extensionEntry, artifactBytes, selectedManifest, bindingOptions);
 assert.equal(selectedReport.status, 'passed');
 assert.deepEqual({ ...selectedReport.extensionChecks }, {
   [policyKey]: { status: 'match' },
@@ -362,7 +411,7 @@ const extensionManifest = await signTrustManifest({
   },
 }, createJws, metadata);
 assertValidCatalog({ ...value, entries: [{ ...extensionEntry, trustManifests: [extensionManifest] }] });
-const extensionRequest = checkCatalogEntryTrustManifest(extensionEntry, artifactBytes, extensionManifest, bindingOptions);
+const extensionRequest = checkEntryEndorsementWithKey(extensionEntry, artifactBytes, extensionManifest, bindingOptions);
 policyValue.privacyPolicyUrl = 'https://example.com/replacement';
 const extensionReport = await extensionRequest;
 assert.equal(extensionReport.status, 'passed');
@@ -372,14 +421,14 @@ assert.deepEqual({ ...extensionReport.extensionChecks }, {
   'com.example.absent': { status: 'not_in_entry' },
 });
 assert.equal('value' in extensionReport.extensionChecks[policyKey], false);
-const changedExtensionReport = await checkCatalogEntryTrustManifest(extensionEntry, artifactBytes, extensionManifest, bindingOptions);
+const changedExtensionReport = await checkEntryEndorsementWithKey(extensionEntry, artifactBytes, extensionManifest, bindingOptions);
 assert.equal(changedExtensionReport.status, 'passed');
 assert.deepEqual({ ...changedExtensionReport.extensionChecks }, {
   [policyKey]: { status: 'mismatch' },
   'com.example.null': { status: 'match' },
   'com.example.absent': { status: 'not_in_entry' },
 });
-const undeclaredExtensionReport = await checkCatalogEntryTrustManifest(extensionEntry, artifactBytes, derived, bindingOptions);
+const undeclaredExtensionReport = await checkEntryEndorsementWithKey(extensionEntry, artifactBytes, derived, bindingOptions);
 assert.equal(undeclaredExtensionReport.status, 'passed');
 assert.deepEqual({ ...undeclaredExtensionReport.extensionChecks }, {});
 const extensionEvaluations = [
@@ -395,19 +444,19 @@ assert.equal(extensionEvaluations.filter(endorsesExtension(policyKey))[0].reques
 assert.deepEqual(extensionEvaluations.filter(endorsesExtension('com.example.unendorsed')), []);
 assert.deepEqual(extensionEvaluations.map(evaluation => endorsesExtension(policyKey)(evaluation)), [true, false, false, false]);
 const fixedNow = Date.parse('2026-08-31T00:00:00Z');
-assert.equal((await checkCatalogEntryTrustManifest(entry, artifactBytes, derived, {
+assert.equal((await checkEntryEndorsementWithKey(entry, artifactBytes, derived, {
   ...bindingOptions, nowMs: fixedNow, clockToleranceMs: 0,
 })).status, 'passed');
-assert.equal((await checkCatalogEntryTrustManifest(entry, artifactBytes, derived, {
+assert.equal((await checkEntryEndorsementWithKey(entry, artifactBytes, derived, {
   ...bindingOptions, nowMs: fixedNow - 1, clockToleranceMs: 0,
 })).status, 'not_yet_valid');
 const expiringManifest = await signTrustManifest({ contributor: 'did:example:alice', subjectSource: { entry } }, createJws, {
   ...metadata, expiresAt: '2026-09-01T00:00:00Z',
 });
-assert.equal((await checkCatalogEntryTrustManifest(entry, artifactBytes, expiringManifest, {
+assert.equal((await checkEntryEndorsementWithKey(entry, artifactBytes, expiringManifest, {
   ...bindingOptions, nowMs: Date.parse('2026-09-01T00:00:00Z'), clockToleranceMs: 0,
 })).status, 'expired');
-const invalidManifest = await checkCatalogEntryTrustManifest(entry, artifactBytes, {
+const invalidManifest = await checkEntryEndorsementWithKey(entry, artifactBytes, {
   ...derived, signature: { ...derived.signature, signer: 'did:example:bob' },
 }, bindingOptions);
 assert.equal(invalidManifest.status, 'invalid_manifest');
@@ -429,7 +478,7 @@ const defaultEntryManifest = await signTrustManifest(
 );
 assert.equal(defaultEntryManifest.signature.profile, 'did-web-v1');
 assert.equal(defaultEntryManifest.signature.expiresAt, '2100-01-01T00:00:00Z');
-assert.equal((await checkCatalogEntryTrustManifest(entry, artifactBytes, defaultEntryManifest, bindingOptions)).status, 'passed');
+assert.equal((await checkEntryEndorsementWithKey(entry, artifactBytes, defaultEntryManifest, bindingOptions)).status, 'passed');
 const signedEntry = { ...entry, trustManifests: manifests };
 assertValidCatalog({ ...value, entries: [signedEntry] });
 assertValidCatalog({ ...value, entries: [{ ...entry, trustManifests: [expiringManifest] }] });
@@ -454,11 +503,11 @@ assert.deepEqual(parseCatalog(malformedCatalog), malformedCatalog);
 assert.throws(() => assertValidCatalog(malformedCatalog), error =>
   error instanceof CatalogValidationError && error.issues.length > 0,
 );
-const malformedReport = await checkCatalogEntry(malformedEntry, artifactBytes);
+const malformedReport = await checkEntryEndorsements(malformedEntry, artifactBytes);
 assert.equal(malformedReport.status, 'checked');
 assert.equal(malformedReport.manifests[0].status, 'invalid_manifest');
 assert.ok(malformedReport.manifests[0].error instanceof CatalogValidationError);
-const excludedMalformed = await checkCatalogEntry(malformedEntry, artifactBytes, { contributors: [] });
+const excludedMalformed = await checkEntryEndorsements(malformedEntry, artifactBytes, { contributors: [] });
 assert.equal(excludedMalformed.status, 'checked');
 assert.deepEqual(excludedMalformed.manifests, [{ manifest: declarationErrors, status: 'not_checked' }]);
 const malformedAttachments = [
@@ -471,22 +520,22 @@ const mixedAttachments = [...malformedAttachments, derived, {
 const mixedEntry = { ...entry, trustManifests: mixedAttachments };
 assert.throws(() => parseCatalog({ ...value, entries: [mixedEntry] }), CatalogParseError);
 assert.equal(aiCatalogSchema.safeParse({ ...value, entries: [mixedEntry] }).success, false);
-const isolatedReport = await checkCatalogEntry(mixedEntry, artifactBytes);
+const isolatedReport = await checkEntryEndorsements(mixedEntry, artifactBytes);
 assert.equal(isolatedReport.status, 'checked');
 assert.deepEqual(isolatedReport.manifests.map(result => result.status), [
   'invalid_manifest', 'invalid_manifest', 'profile_not_implemented', 'unsigned',
 ]);
 assert.deepEqual(isolatedReport.manifests.map(result => result.manifest), mixedAttachments);
 assert.ok(isolatedReport.manifests.slice(0, 2).every(result => result.error instanceof CatalogValidationError));
-const excludedRawReport = await checkCatalogEntry(mixedEntry, artifactBytes, { contributors: [] });
+const excludedRawReport = await checkEntryEndorsements(mixedEntry, artifactBytes, { contributors: [] });
 assert.equal(excludedRawReport.status, 'checked');
 assert.deepEqual(excludedRawReport.manifests, mixedAttachments.map(manifest => ({ manifest, status: 'not_checked' })));
 for (const trustManifests of [malformedAttachments, null, 'invalid']) {
-  assert.equal((await checkCatalogEntryTrustManifest({ ...entry, trustManifests }, artifactBytes, derived, bindingOptions)).status, 'passed');
+  assert.equal((await checkEntryEndorsementWithKey({ ...entry, trustManifests }, artifactBytes, derived, bindingOptions)).status, 'passed');
 }
 for (const operation of [
-  () => checkCatalogEntry({ ...entry, identifier: 42 }, artifactBytes),
-  () => checkCatalogEntryTrustManifest({ ...entry, identifier: 42 }, artifactBytes, derived, bindingOptions),
+  () => checkEntryEndorsements({ ...entry, identifier: 42 }, artifactBytes),
+  () => checkEntryEndorsementWithKey({ ...entry, identifier: 42 }, artifactBytes, derived, bindingOptions),
 ]) {
   const invalidEntry = await operation();
   assert.equal(invalidEntry.status, 'invalid_entry');
@@ -520,22 +569,22 @@ assert.throws(() => assertValidCatalog({
   ...value, entries: [{ ...entry, trustManifests: [wrongKidManifest] }],
 }), CatalogValidationError);
 const sharedArtifactFailure = { status: 'artifact_digest_mismatch' };
-assert.deepEqual(await checkCatalogEntry({ ...entry, trustManifests: [malformedJwsManifest] }, new Uint8Array([0])), sharedArtifactFailure);
-assert.deepEqual(await checkCatalogEntryTrustManifest(entry, new Uint8Array([0]), malformedJwsManifest, bindingOptions), sharedArtifactFailure);
+assert.deepEqual(await checkEntryEndorsements({ ...entry, trustManifests: [malformedJwsManifest] }, new Uint8Array([0])), sharedArtifactFailure);
+assert.deepEqual(await checkEntryEndorsementWithKey(entry, new Uint8Array([0]), malformedJwsManifest, bindingOptions), sharedArtifactFailure);
 const parsedManifests = parseCatalog({ ...value, entries: [signedEntry] }).entries[0].trustManifests;
-const report = await checkCatalogEntry(signedEntry, artifactBytes);
+const report = await checkEntryEndorsements(signedEntry, artifactBytes);
 assert.equal(report.status, 'checked');
 assert.deepEqual(report.manifests.map(result => result.manifest), parsedManifests);
 assert.ok(report.manifests.every(result => !Object.hasOwn(result, 'index')));
 assert.deepEqual(report.manifests.map(result => result.status), ['profile_not_implemented', 'profile_not_implemented', 'profile_not_implemented']);
-const uncheckedReport = await checkCatalogEntry(signedEntry, artifactBytes, { contributors: [], nowMs: fixedNow, clockToleranceMs: 0 });
+const uncheckedReport = await checkEntryEndorsements(signedEntry, artifactBytes, { contributors: [], nowMs: fixedNow, clockToleranceMs: 0 });
 assert.equal(uncheckedReport.status, 'checked');
 assert.deepEqual(uncheckedReport.manifests, parsedManifests.map(manifest => ({ manifest, status: 'not_checked' })));
-const publisherOnly = await checkCatalogEntry(signedEntry, artifactBytes, { contributors: [], alwaysCheckPublisherManifests: true });
+const publisherOnly = await checkEntryEndorsements(signedEntry, artifactBytes, { contributors: [], alwaysCheckPublisherManifests: true });
 assert.equal(publisherOnly.status, 'checked');
 assert.deepEqual(publisherOnly.manifests, parsedManifests.map(manifest => ({ manifest, status: 'not_checked' })));
 const publisherMetadata = { contributor: 'did:web:example.com', extensions: { 'com.example': true } };
-const selectedPublisher = await checkCatalogEntry({ ...signedEntry, trustManifests: [...manifests, publisherMetadata] }, artifactBytes, {
+const selectedPublisher = await checkEntryEndorsements({ ...signedEntry, trustManifests: [...manifests, publisherMetadata] }, artifactBytes, {
   contributors: [], alwaysCheckPublisherManifests: true, clockToleranceMs: 0,
 });
 assert.equal(selectedPublisher.status, 'checked');
@@ -544,41 +593,148 @@ assert.deepEqual(selectedPublisher.manifests, [
   { manifest: publisherMetadata, status: 'unsigned' },
 ]);
 const inlineEntry = { identifier: 'inline', type: 'application/json', data: null };
-assert.deepEqual(await checkCatalogEntry(inlineEntry), { status: 'checked', manifests: [] });
+assert.deepEqual(await checkEntryEndorsements(inlineEntry), { status: 'checked', manifests: [] });
 const inlineSubject = {
   identifier: inlineEntry.identifier,
   type: inlineEntry.type,
   digest: 'sha256:74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b',
 };
 const inlineManifest = await signTrustManifest({ contributor: 'did:example:alice', subject: inlineSubject }, createJws, metadata);
-assert.equal((await checkCatalogEntryTrustManifest({ ...inlineEntry, digest: inlineSubject.digest }, inlineManifest, bindingOptions)).status, 'passed');
-const unavailablePublisher = await checkCatalogEntry(inlineEntry, { contributors: [], alwaysCheckPublisherManifests: true });
+assert.equal((await checkEntryEndorsementWithKey({ ...inlineEntry, digest: inlineSubject.digest }, inlineManifest, bindingOptions)).status, 'passed');
+const unavailablePublisher = await checkEntryEndorsements(inlineEntry, { contributors: [], alwaysCheckPublisherManifests: true });
 assert.deepEqual(unavailablePublisher, { status: 'checked', manifests: [] });
-const invalidManifestReport = await checkCatalogEntry({ ...inlineEntry, trustManifests: [{ contributor: 'did:example:alice' }] });
+const invalidManifestReport = await checkEntryEndorsements({ ...inlineEntry, trustManifests: [{ contributor: 'did:example:alice' }] });
 assert.equal(invalidManifestReport.status, 'checked');
 assert.equal(invalidManifestReport.manifests[0].status, 'invalid_manifest');
 assert.ok(invalidManifestReport.manifests[0].error instanceof CatalogValidationError);
-const wrongArtifact = await checkCatalogEntry({ ...entry, digest: 'sha256:' + '0'.repeat(64) }, artifactBytes, { contributors: [] });
+const wrongArtifact = await checkEntryEndorsements({ ...entry, digest: 'sha256:' + '0'.repeat(64) }, artifactBytes, { contributors: [] });
 assert.deepEqual(wrongArtifact, { status: 'artifact_digest_mismatch' });
-assert.deepEqual(await checkCatalogEntry({ ...inlineEntry, digest: 'sha256:00' }), { status: 'invalid_digest' });
-assert.deepEqual(await checkCatalogEntry({ ...inlineEntry, digest: 'blake3:00' }), {
+assert.deepEqual(await checkEntryEndorsements({ ...inlineEntry, digest: 'sha256:00' }), { status: 'invalid_digest' });
+assert.deepEqual(await checkEntryEndorsements({ ...inlineEntry, digest: 'blake3:00' }), {
   status: 'digest_algorithm_not_implemented', algorithm: 'blake3',
 });
 await assert.rejects(signTrustManifest({ contributor: 'did:example:alice', subject }, input => ({
   ...createJws(input, 'flattened'), payload: 'different',
 }), metadata), TypeError);
 for (const property of ['identifier', 'version']) {
-  const result = await checkCatalogEntryTrustManifest({ ...entry, [property]: 'different' }, artifactBytes, derived, bindingOptions);
+  const result = await checkEntryEndorsementWithKey({ ...entry, [property]: 'different' }, artifactBytes, derived, bindingOptions);
   assert.equal(result.status, 'invalid_manifest');
   assert.ok(result.error.issues.some(issue => issue.path.includes(property)));
 }
 const abortController = new AbortController();
 const cancellationReason = new Error('Packed consumer cancellation');
 abortController.abort(cancellationReason);
-await assert.rejects(checkCatalogEntry(signedEntry, artifactBytes, { signal: abortController.signal }), error => error === cancellationReason);
+await assert.rejects(checkEntryEndorsements(signedEntry, artifactBytes, { signal: abortController.signal }), error => error === cancellationReason);
 `,
   );
   run(node, ['smoke.mjs'], { cwd: consumerDirectory });
+
+  await writeFile(
+    join(consumerDirectory, 'catalog-profile-node-smoke.mjs'),
+    `import { strict as assert } from 'node:assert';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import dns from 'node:dns/promises';
+import https from 'node:https';
+import { readFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+
+const cert = await readFile(${JSON.stringify(join(root, 'tests/fixtures/transport-cert.pem'))});
+const key = await readFile(${JSON.stringify(join(root, 'tests/fixtures/transport-key.pem'))});
+const identity = 'did:web:publisher.example';
+const keys = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const document = {
+  id: identity,
+  verificationMethod: [{ id: identity + '#key', type: 'JsonWebKey2020', controller: identity,
+    publicKeyJwk: keys.publicKey.export({ format: 'jwk' }) }],
+  assertionMethod: ['#key'],
+};
+const requests = [];
+const checkedAddresses = [];
+const server = https.createServer({ cert, key }, (request, response) => {
+  requests.push(request.url);
+  response.setHeader('Content-Type', 'application/did+json');
+  if (request.url === '/.well-known/did.json') response.writeHead(302, { Location: '/did-document' }).end();
+  else if (request.url === '/did-document') response.end(JSON.stringify(document));
+  else response.writeHead(404).end();
+});
+const nativeLookup = dns.lookup;
+const nativeRequest = https.request;
+try {
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  dns.lookup = async hostname => {
+    assert.equal(hostname, 'publisher.example');
+    return [{ address: '8.8.8.8', family: 4 }];
+  };
+  https.request = (url, options) => {
+    assert.equal(url.hostname, 'publisher.example');
+    const target = new URL(url);
+    target.port = String(server.address().port);
+    return nativeRequest(target, { ...options, ca: cert,
+      lookup(hostname, lookupOptions, callback) {
+        options.lookup(hostname, lookupOptions, (error, address, family) => {
+          if (error) return callback(error, []);
+          checkedAddresses.push(...(Array.isArray(address) ? address.map(item => item.address) : [address]));
+          if (Array.isArray(address)) callback(null, [{ address: '127.0.0.1', family: 4 }]);
+          else callback(null, '127.0.0.1', family ?? 4);
+        });
+      },
+    });
+  };
+  syncBuiltinESMExports();
+  const sdk = await import(${JSON.stringify(pkg.name)});
+  const nowMs = Date.parse('2026-11-20T12:00:00Z');
+  const options = { nowMs, clockToleranceMs: 0, resolutionTimeoutMs: 2_000 };
+  function signedCatalog(host = { displayName: 'Publisher', identifier: identity }, metadata = {}) {
+    const catalog = { specVersion: '0.9', entries: [], ...(host === null ? {} : { host: { displayName: 'Publisher', ...host } }),
+      signature: { signer: identity, profile: 'did-web-v1', issuedAt: '2026-11-19T00:00:00Z', ...metadata } };
+    const header = Buffer.from(JSON.stringify({ alg: 'ES256', typ: 'ai-catalog+jws', kid: identity + '#key' })).toString('base64url');
+    const payload = Buffer.from(sdk.createCatalogSignaturePayload(catalog)).toString('base64url');
+    const signature = sign('sha256', Buffer.from(header + '.' + payload), {
+      key: keys.privateKey, dsaEncoding: 'ieee-p1363',
+    }).toString('base64url');
+    catalog.signature.jws = header + '..' + signature;
+    return catalog;
+  }
+  const catalog = signedCatalog();
+  assert.deepEqual(await sdk.checkCatalogEndorsement(catalog, options), { status: 'passed' });
+  const suppliedKey = keys.publicKey.toCryptoKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  const beforeContext = requests.length;
+  assert.deepEqual(await sdk.checkCatalogEndorsementWithKey(catalog, {
+    publicKey: suppliedKey, expectedAlgorithm: 'ES256', nowMs,
+  }), { status: 'passed' });
+  assert.equal(requests.length, beforeContext);
+  for (const [host, status] of [
+    [null, 'operator_identifier_missing'],
+    [{ identifier: 'did:web:Publisher.example' }, 'operator_mismatch'],
+  ]) {
+    assert.deepEqual(await sdk.checkCatalogEndorsement(signedCatalog(host), options), { status });
+  }
+  const missingOperator = signedCatalog(null);
+  assert.deepEqual(await sdk.checkCatalogEndorsement({ ...missingOperator, future: true }, options), { status: 'invalid_signature' });
+  assert.deepEqual(await sdk.checkCatalogEndorsement(signedCatalog(null, {
+    expiresAt: '2026-11-20T00:00:00Z',
+  }), options), { status: 'expired' });
+  document.assertionMethod = [];
+  const unauthorized = await sdk.checkCatalogEndorsement(missingOperator, options);
+  assert.equal(unauthorized.status, 'issuer_check_failed');
+  assert.ok(unauthorized.error instanceof Error);
+  assert.ok(requests.includes('/.well-known/did.json'));
+  assert.ok(requests.includes('/did-document'));
+  assert.ok(checkedAddresses.length > 0);
+  assert.ok(checkedAddresses.every(address => address === '8.8.8.8'));
+} finally {
+  dns.lookup = nativeLookup;
+  https.request = nativeRequest;
+  syncBuiltinESMExports();
+  server.closeAllConnections();
+  if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+}
+`,
+  );
+  run(node, ['catalog-profile-node-smoke.mjs'], { cwd: consumerDirectory });
 
   // Resolve with browser conditions in isolation and reject all Node built-ins.
   await writeFile(
@@ -592,6 +748,7 @@ const hooks = registerHooks({
     return nextResolve(specifier, { ...context, conditions: context.conditions.filter(condition => condition !== 'node') });
   },
 });
+const nativeFetch = globalThis.fetch;
 try {
   const core = await import(${JSON.stringify(pkg.name)});
   const catalog = core.parseCatalog({
@@ -605,7 +762,35 @@ try {
   assert.equal(core.isEntryType(catalog.entries[0], 'application/json'), true);
   assert.equal(core.isNotEntryType(catalog.entries[0], core.entryTypes.aiCatalog), true);
   assert.equal(catalog.entries.filter(core.isNotEntryType(core.entryTypes.aiCatalog)).length, 1);
+  const identity = 'did:web:publisher.example';
+  const keys = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const publicKeyJwk = await crypto.subtle.exportKey('jwk', keys.publicKey);
+  const requests = [];
+  globalThis.fetch = async url => {
+    requests.push(String(url));
+    assert.equal(String(url), 'https://publisher.example/.well-known/did.json');
+    return Response.json({ id: identity, assertionMethod: ['#key'], verificationMethod: [{
+      id: identity + '#key', type: 'JsonWebKey2020', controller: identity, publicKeyJwk,
+    }] });
+  };
+  const root = { ...catalog, host: { displayName: 'Publisher', identifier: identity }, signature: {
+    signer: identity, profile: 'did-web-v1', issuedAt: '2026-11-19T00:00:00Z',
+  } };
+  const base64url = bytes => btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+  const header = base64url(new TextEncoder().encode(JSON.stringify({ alg: 'ES256', typ: 'ai-catalog+jws', kid: identity + '#key' })));
+  const payload = base64url(core.createCatalogSignaturePayload(root));
+  const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, keys.privateKey,
+    new TextEncoder().encode(header + '.' + payload));
+  root.signature.jws = header + '..' + base64url(new Uint8Array(signature));
+  const nowMs = Date.parse('2026-11-20T12:00:00Z');
+  assert.deepEqual(await core.checkCatalogEndorsementWithKey(root, {
+    publicKey: keys.publicKey, expectedAlgorithm: 'ES256', nowMs,
+  }), { status: 'passed' });
+  assert.deepEqual(requests, []);
+  assert.deepEqual(await core.checkCatalogEndorsement(root, { nowMs }), { status: 'passed' });
+  assert.deepEqual(requests, ['https://publisher.example/.well-known/did.json']);
 } finally {
+  globalThis.fetch = nativeFetch;
   hooks.deregister();
 }
 `,
@@ -653,6 +838,8 @@ crypto.subtle.exportKey('jwk', nativeAnnotatedKey);
   createDigest,
   checkDigest,
   checkCatalogSignature,
+  checkCatalogEndorsement,
+  checkCatalogEndorsementWithKey,
   discoverCatalog,
   loadCatalogFromEntry,
   entryTypes,
@@ -670,6 +857,9 @@ configure({ requirePublicAccessHeaders: true });
 const digest: Promise<string> = createDigest(new Uint8Array());
 const digestCheck = checkDigest(null, 'sha256:' + '0'.repeat(64));
 const signatureCheck = checkCatalogSignature({ specVersion: '0.9', entries: [] }, { publicKey: key, expectedAlgorithm: 'ES256' });
+const rootCheck = checkCatalogEndorsement({ specVersion: '0.9', entries: [] });
+const rootKeyCheck = checkCatalogEndorsementWithKey({ specVersion: '0.9', entries: [] }, { publicKey: key, expectedAlgorithm: 'ES256' });
+void rootCheck; void rootKeyCheck;
 ${cryptoKeyTypeChecks}
 ${nativeCryptoKeyTypeChecks}
 const discovery = discoverCatalog('https://example.com/', { strategy: 'well-known' });
@@ -782,8 +972,10 @@ import {} from '${pkg.name}/discovery';
 import {} from '${pkg.name}/verification';
 import {
   canonicalizeJsonValueToBytes,
-  checkCatalogEntry,
-  checkCatalogEntryTrustManifest,
+  checkEntryEndorsements,
+  checkEntryEndorsementWithKey,
+  checkCatalogEndorsement,
+  checkCatalogEndorsementWithKey,
   checkCatalogSignature,
   checkDigest,
   checkTrustManifestSignature,
@@ -796,10 +988,14 @@ import {
   type DigestAlgorithm,
   type DigestCheckResult,
   type ExtensionCheckResult,
-  type CatalogEntryTrustManifestCheckOptions,
-  type CatalogEntryTrustManifestCheckResult,
-  type CatalogEntryCheckOptions,
-  type CatalogEntryCheckResult,
+  type EntryEndorsementWithKeyCheckOptions,
+  type EntryEndorsementWithKeyCheckResult,
+  type EntryEndorsementsCheckOptions,
+  type EntryEndorsementsCheckResult,
+  type CatalogEndorsementCheckOptions,
+  type CatalogEndorsementCheckResult,
+  type CatalogEndorsementWithKeyCheckOptions,
+  type CatalogEndorsementWithKeyCheckResult,
   type SignatureCheckOptions,
   type SignatureCheckResult,
   type TrustManifestContent,
@@ -825,7 +1021,7 @@ async function checkUrlCatalog(entry: CatalogEntryWithUrl) {
     const bytes: Uint8Array = loaded.bytes;
     const url: string = loaded.url;
     const catalog: AICatalog = loaded.catalog;
-    await checkCatalogEntry(entry, bytes);
+    await checkEntryEndorsements(entry, bytes);
     void url; void catalog;
   }
 }
@@ -837,7 +1033,7 @@ async function checkInlineCatalog(entry: CatalogEntryWithData) {
     const url: string | undefined = loaded.url;
     // @ts-expect-error Inline catalogs have no fetched body bytes.
     loaded.bytes;
-    await checkCatalogEntry(entry);
+    await checkEntryEndorsements(entry);
     void catalog; void url;
   }
 }
@@ -985,39 +1181,100 @@ const signatureOptions: SignatureCheckOptions = { publicKey: signaturePublicKey,
 ${cryptoKeyTypeChecks}
 const signatureCheck: Promise<SignatureCheckResult> = checkTrustManifestSignature(trustManifest, signatureOptions);
 const catalogSignatureCheck: Promise<SignatureCheckResult> = checkCatalogSignature(authored, signatureOptions);
+const catalogKeyOptions: CatalogEndorsementWithKeyCheckOptions = {
+  ...signatureOptions, nowMs: 0, clockToleranceMs: 0,
+};
+const catalogOptions: CatalogEndorsementCheckOptions = {
+  nowMs: 0, clockToleranceMs: 0, signal: new AbortController().signal,
+  resolutionTimeoutMs: 2_000, maxResponseBytes: 4096,
+};
+const contextualCatalog: Promise<CatalogEndorsementWithKeyCheckResult> = checkCatalogEndorsementWithKey(authored, catalogKeyOptions);
+const automaticCatalog: Promise<CatalogEndorsementCheckResult> = checkCatalogEndorsement(authored, catalogOptions);
+const defaultCatalog: Promise<CatalogEndorsementCheckResult> = checkCatalogEndorsement(authored);
+// @ts-expect-error Contextual catalog checks require an explicit key and algorithm.
+checkCatalogEndorsementWithKey(authored, { nowMs: 0 });
+// @ts-expect-error Automatic catalog authentication resolves its own key.
+checkCatalogEndorsement(authored, { publicKey: signaturePublicKey });
+// @ts-expect-error Root catalog authentication has no contributor selection.
+checkCatalogEndorsement(authored, { contributors: [] });
+// @ts-expect-error Supplied-key checks have no network configuration.
+const catalogNetworkOption: CatalogEndorsementWithKeyCheckOptions = { ...catalogKeyOptions, resolutionTimeoutMs: 2_000 };
+function inspectCatalogResult(result: CatalogEndorsementCheckResult) {
+  if (result.status === 'passed') {
+    const passed: { status: 'passed' } = result;
+    // @ts-expect-error Root success has no operator-attribution Boolean.
+    result.isOperatorEndorsement;
+    // @ts-expect-error Root success has no publisher-attribution Boolean.
+    result.isPublisherEndorsement;
+    // @ts-expect-error Root checks do not report independent entry endorsements.
+    result.manifests;
+    void passed;
+  } else if (result.status === 'invalid_catalog') {
+    const diagnostic: CatalogParseError | CatalogValidationError = result.error;
+    const issues: readonly CatalogIssue[] = diagnostic.issues;
+    void issues;
+  } else if (result.status === 'profile_check_failed' || result.status === 'issuer_check_failed') {
+    const diagnostic: Error = result.error;
+    void diagnostic;
+  } else if (result.status === 'profile_not_implemented') {
+    const profile: string = result.profile;
+    void profile;
+  } else if (result.status === 'algorithm_mismatch') {
+    const algorithm: string = result.algorithm;
+    void algorithm;
+  } else if (result.status === 'operator_identifier_missing' || result.status === 'operator_mismatch') {
+    // @ts-expect-error Authenticated operator-policy outcomes have no error wrapper.
+    result.error;
+  }
+}
+function inspectContextualCatalogResult(result: CatalogEndorsementWithKeyCheckResult) {
+  if (result.status === 'passed') {
+    // @ts-expect-error Supplied keys do not assert catalog-operator identity.
+    result.isOperatorEndorsement;
+    // @ts-expect-error Root contextual checks do not return extension reports.
+    result.extensionChecks;
+  } else if (result.status === 'invalid_catalog') {
+    const diagnostic: CatalogParseError | CatalogValidationError = result.error;
+    void diagnostic;
+  }
+}
+// @ts-expect-error Supplied-key results do not include operator-policy outcomes.
+const contextualOperatorResult: CatalogEndorsementWithKeyCheckResult = { status: 'operator_mismatch' };
+void contextualCatalog; void automaticCatalog; void defaultCatalog; void catalogNetworkOption;
+void inspectCatalogResult; void inspectContextualCatalogResult; void contextualOperatorResult;
 const entryWithData: CatalogEntryWithData = { identifier: subject.identifier, type: subject.type, digest: subject.digest, data: null, trustManifests: [trustManifest] };
 const entryWithUrl: CatalogEntryWithUrl = { identifier: subject.identifier, version: '', type: subject.type, digest: subject.digest, url: 'https://example.com/artifact', trustManifests: [trustManifest] };
-const manifestOptions: CatalogEntryTrustManifestCheckOptions = {
+const manifestOptions: EntryEndorsementWithKeyCheckOptions = {
   ...signatureOptions, nowMs: Date.parse('2026-08-31T00:00:00Z'), clockToleranceMs: 0,
 };
 // @ts-expect-error Contextual checks always evaluate every declared extension digest.
-const invalidManifestExtensionSelection: CatalogEntryTrustManifestCheckOptions = { ...manifestOptions, extensionKeys: [] };
-const dataBindingCheck: Promise<CatalogEntryTrustManifestCheckResult> = checkCatalogEntryTrustManifest(entryWithData, trustManifest, manifestOptions);
-const urlBindingCheck: Promise<CatalogEntryTrustManifestCheckResult> = checkCatalogEntryTrustManifest(entryWithUrl, new Uint8Array(), trustManifest, manifestOptions);
+const invalidManifestExtensionSelection: EntryEndorsementWithKeyCheckOptions = { ...manifestOptions, extensionKeys: [] };
+const dataBindingCheck: Promise<EntryEndorsementWithKeyCheckResult> = checkEntryEndorsementWithKey(entryWithData, trustManifest, manifestOptions);
+const urlBindingCheck: Promise<EntryEndorsementWithKeyCheckResult> = checkEntryEndorsementWithKey(entryWithUrl, new Uint8Array(), trustManifest, manifestOptions);
 const unionEntry = authored.entries[0];
 const unionBindingCheck = unionEntry === undefined ? undefined : isCatalogEntryWithData(unionEntry)
-  ? checkCatalogEntryTrustManifest(unionEntry, trustManifest, signatureOptions)
-  : checkCatalogEntryTrustManifest(unionEntry, new Uint8Array(), trustManifest, signatureOptions);
+  ? checkEntryEndorsementWithKey(unionEntry, trustManifest, signatureOptions)
+  : checkEntryEndorsementWithKey(unionEntry, new Uint8Array(), trustManifest, signatureOptions);
 // @ts-expect-error Entries with url require explicit artifact bytes.
-checkCatalogEntryTrustManifest(entryWithUrl, trustManifest, signatureOptions);
+checkEntryEndorsementWithKey(entryWithUrl, trustManifest, signatureOptions);
 // @ts-expect-error Entries with data do not accept separate artifact bytes.
-checkCatalogEntryTrustManifest(entryWithData, new Uint8Array(), trustManifest, signatureOptions);
-const options: CatalogEntryCheckOptions = {
+checkEntryEndorsementWithKey(entryWithData, new Uint8Array(), trustManifest, signatureOptions);
+const options: EntryEndorsementsCheckOptions = {
   contributors: ['did:example:alice'], alwaysCheckPublisherManifests: true, clockToleranceMs: 0, nowMs: 0,
   signal: new AbortController().signal, resolutionTimeoutMs: 60_000, maxResponseBytes: 16 * 1024 * 1024,
 };
 // @ts-expect-error Contextual checks always evaluate every declared extension digest.
-const invalidEntryExtensionSelection: CatalogEntryCheckOptions = { ...options, extensionKeys: [] };
-const dataCheck: Promise<CatalogEntryCheckResult> = checkCatalogEntry(entryWithData);
-const configuredDataCheck: Promise<CatalogEntryCheckResult> = checkCatalogEntry(entryWithData, options);
-const urlCheck: Promise<CatalogEntryCheckResult> = checkCatalogEntry(entryWithUrl, new Uint8Array());
-const configuredUrlCheck: Promise<CatalogEntryCheckResult> = checkCatalogEntry(entryWithUrl, new Uint8Array(), options);
+const invalidEntryExtensionSelection: EntryEndorsementsCheckOptions = { ...options, extensionKeys: [] };
+const dataCheck: Promise<EntryEndorsementsCheckResult> = checkEntryEndorsements(entryWithData);
+const configuredDataCheck: Promise<EntryEndorsementsCheckResult> = checkEntryEndorsements(entryWithData, options);
+const urlCheck: Promise<EntryEndorsementsCheckResult> = checkEntryEndorsements(entryWithUrl, new Uint8Array());
+const configuredUrlCheck: Promise<EntryEndorsementsCheckResult> = checkEntryEndorsements(entryWithUrl, new Uint8Array(), options);
 // @ts-expect-error Entries with url require explicit artifact bytes.
-checkCatalogEntry(entryWithUrl, options);
+checkEntryEndorsements(entryWithUrl, options);
 // @ts-expect-error Entries with data do not accept separate artifact bytes.
-checkCatalogEntry(entryWithData, new Uint8Array(), options);
+checkEntryEndorsements(entryWithData, new Uint8Array(), options);
 // @ts-expect-error Automatic verification selects its own keys.
-checkCatalogEntry(entryWithData, { publicKey: signaturePublicKey });
+checkEntryEndorsements(entryWithData, { publicKey: signaturePublicKey });
 const authoredPolicyUrls: PolicyUrls = {
   privacyPolicyUrl: 'https://example.com/privacy', termsOfServiceUrl: 'https://example.com/terms',
 };
@@ -1031,7 +1288,7 @@ async function readPublisherPolicyUrls(entryWithUrl: CatalogEntryWithUrl, artifa
   const parsedPolicyUrls = policyUrlsSchema.safeParse(
     entryWithUrl.extensions?.[policyUrlsKey],
   );
-  const report = await checkCatalogEntry(entryWithUrl, artifactBytes);
+  const report = await checkEntryEndorsements(entryWithUrl, artifactBytes);
 
   if (parsedPolicyUrls.success && report.status === 'checked') {
     const policyUrlsEndorsements = report.manifests.filter(
@@ -1065,7 +1322,7 @@ function checkStandaloneExtensionResult(evaluation: TrustManifestEvaluation) {
   void matches;
 }
 void checkStandaloneExtensionResult;
-const manifestReport = {} as CatalogEntryTrustManifestCheckResult;
+const manifestReport = {} as EntryEndorsementWithKeyCheckResult;
 if (manifestReport.status === 'passed') {
   const extension: ExtensionCheckResult | undefined = manifestReport.extensionChecks['example.com'];
   if (extension?.status === 'match') {
@@ -1097,7 +1354,7 @@ if (manifestReport.status === 'digest_algorithm_not_implemented' || manifestRepo
   const algorithm: string = manifestReport.algorithm;
   void algorithm;
 }
-const report = {} as CatalogEntryCheckResult;
+const report = {} as EntryEndorsementsCheckResult;
 if (report.status === 'checked') {
   const policyUrlsKey = extensionKeys.policyUrls;
   report.manifests.filter(endorsesExtension(policyUrlsKey)).map(endorsement => {

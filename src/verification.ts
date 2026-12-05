@@ -9,6 +9,7 @@ import { DIGEST_PATTERN, DIGEST_HEX_LENGTHS } from './internal/digest.js';
 import { preflightJsonValue } from './internal/json-value.js';
 import { resolveDidWeb } from './internal/did-web.js';
 import {
+  inspectDidWebSigner,
   inspectSignerProfile,
   publisherIdentityFor,
   authorizePublisherKey,
@@ -16,10 +17,11 @@ import {
   IssuerCheckError,
 } from './internal/publisher-profile.js';
 import {
+  safeParseCatalog,
   safeParseCatalogEntry,
   safeParseTrustManifest,
 } from './internal/parser.js';
-import { validateTrustManifest } from './internal/validation.js';
+import { validateCatalogSignature, validateTrustManifest } from './internal/validation.js';
 import { CatalogParseError, CatalogValidationError } from './types.js';
 import type {
   Signature,
@@ -459,6 +461,68 @@ export type SignatureCheckResult =
   | { status: 'jws_feature_not_implemented' }
   | { status: 'invalid_signature' };
 
+/** Caller-selected key and time controls for a catalog endorsement. */
+export interface CatalogEndorsementWithKeyCheckOptions
+  extends SignatureCheckOptions {
+  /** Evaluation instant as safe integer UTC epoch milliseconds; defaults to the clock near completion. */
+  nowMs?: number;
+  /** Nonnegative safe integer milliseconds of clock skew. Defaults to 60,000. */
+  clockToleranceMs?: number;
+}
+
+/** Time and DID-resolution controls for Catalog Profile verification. */
+export interface CatalogEndorsementCheckOptions {
+  /** Evaluation instant as safe integer UTC epoch milliseconds; defaults to the clock near completion. */
+  nowMs?: number;
+  /** Nonnegative safe integer milliseconds of clock skew. Defaults to 60,000. */
+  clockToleranceMs?: number;
+  /** Cancels the whole operation; cancellation rejects with the signal reason. */
+  signal?: AbortSignal;
+  /** Deadline for the DID resolution, including DNS/redirects/body/parsing. Defaults to 60,000 ms. */
+  resolutionTimeoutMs?: number;
+  /** Maximum decoded body size for the DID document. Defaults to 16 MiB. */
+  maxResponseBytes?: number;
+}
+
+type TimeCheckFailure =
+  | { status: 'not_yet_valid' }
+  | { status: 'expired' };
+
+type ProfileCheckFailure =
+  | { status: 'profile_not_implemented'; profile: string }
+  | { status: 'profile_check_failed'; error: Error }
+  | { status: 'issuer_check_failed'; error: Error };
+
+type CatalogCommonFailure =
+  | {
+      status: 'invalid_catalog';
+      error: CatalogParseError | CatalogValidationError;
+    }
+  | SignatureCheckFailure
+  | TimeCheckFailure;
+
+/**
+ * The outcome of contextual catalog checks with a caller-selected key.
+ * `passed` establishes declaration, signature, and time acceptance; identity
+ * authentication and signer-profile enforcement remain the caller's responsibility.
+ */
+export type CatalogEndorsementWithKeyCheckResult =
+  | { status: 'passed' }
+  | CatalogCommonFailure;
+
+/**
+ * The outcome of complete Catalog Profile verification. `passed` authenticates
+ * the snapshot as an endorsement by its declared catalog operator.
+ * Operator-identifier failures mean signer authentication, signature, and time
+ * checks passed, but `host.identifier` was absent or differed from the signer.
+ */
+export type CatalogEndorsementCheckResult =
+  | { status: 'passed' }
+  | { status: 'operator_identifier_missing' }
+  | { status: 'operator_mismatch' }
+  | CatalogCommonFailure
+  | ProfileCheckFailure;
+
 type ArtifactCheckFailure =
   | { status: 'artifact_digest_mismatch' }
   | { status: 'invalid_digest' }
@@ -472,7 +536,7 @@ type EntryStructureFailure = {
 type EntryCheckFailure = EntryStructureFailure | ArtifactCheckFailure;
 
 /** The outcome of checking one explicit manifest using a caller-selected key. */
-export type CatalogEntryTrustManifestCheckResult =
+export type EntryEndorsementWithKeyCheckResult =
   | { status: 'passed'; extensionChecks: ExtensionChecks }
   | EntryCheckFailure
   | { status: 'invalid_manifest'; error: CatalogValidationError }
@@ -481,7 +545,7 @@ export type CatalogEntryTrustManifestCheckResult =
   | { status: 'expired' };
 
 /** Caller-selected key and time controls for one explicit manifest. */
-export interface CatalogEntryTrustManifestCheckOptions
+export interface EntryEndorsementWithKeyCheckOptions
   extends SignatureCheckOptions {
   /** Nonnegative safe integer milliseconds of clock skew. Defaults to 60,000. */
   clockToleranceMs?: number;
@@ -490,9 +554,10 @@ export interface CatalogEntryTrustManifestCheckOptions
 }
 
 /** Selection, time, and DID-resolution controls for an entry check. */
-export interface CatalogEntryCheckOptions {
+export interface EntryEndorsementsCheckOptions {
   /**
-   * Omitted checks all; an empty array checks none. Values match exactly.
+   * Omitted checks all; an empty array checks none unless
+   * `alwaysCheckPublisherManifests` adds publisher manifests. Values match exactly.
    * Unselected manifests receive `not_checked`.
    */
   contributors?: readonly string[];
@@ -534,7 +599,7 @@ export type TrustManifestEvaluation =
     > & { manifest: TrustManifest });
 
 /** A report of the requested checks, without an application acceptance policy. */
-export type CatalogEntryCheckResult =
+export type EntryEndorsementsCheckResult =
   | EntryCheckFailure
   | { status: 'checked'; manifests: TrustManifestEvaluation[] };
 
@@ -804,34 +869,160 @@ export async function checkTrustManifestSignature(
   return executeSignatureCheck(snapshot);
 }
 
+function captureCatalogForEndorsement(
+  catalog: AICatalog,
+): { catalog: AICatalog } | Extract<CatalogCommonFailure, { status: 'invalid_catalog' }> {
+  assertCanonicalizableJsonObject(catalog, 'catalog');
+  const parsed = safeParseCatalog(catalog);
+  if (!parsed.success) return { status: 'invalid_catalog', error: parsed.error };
+  const error = validateCatalogSignature(parsed.data);
+  if (error !== undefined) return { status: 'invalid_catalog', error };
+  return { catalog: parsed.data };
+}
+
+/**
+ * Checks catalog structure, root signature declarations, the supplied-key
+ * signature over the canonical snapshot, and its time window.
+ *
+ * The caller selects and applies the signer profile and authenticates and
+ * authorizes the supplied key for the exact `signature.signer`. This operation
+ * performs no network requests or `host.identifier`/signer comparison.
+ * `passed` does not establish catalog-operator attribution.
+ *
+ * The catalog and options are captured before asynchronous work. Structural
+ * parsing includes nested field shapes, but this does not run complete
+ * authoring validation or independently verify entry endorsements or artifacts.
+ * Time failures mean the preceding declaration and signature checks passed.
+ * Unexpected runtime or cryptographic failures reject the promise.
+ *
+ * @throws {TypeError} If the catalog is not plain JSON, options are invalid,
+ * or the key is not a public P-256 CryptoKey usable for ES256 verification.
+ * @throws {RangeError} If the catalog exceeds supported JSON resource limits.
+ */
+export async function checkCatalogEndorsementWithKey(
+  catalog: AICatalog,
+  options: CatalogEndorsementWithKeyCheckOptions,
+): Promise<CatalogEndorsementWithKeyCheckResult> {
+  const keyOptions = snapshotSignatureCheckOptions(options);
+  const timeOptions = snapshotTimeCheckOptions(options);
+  const captured = captureCatalogForEndorsement(catalog);
+  if ('status' in captured) return captured;
+  const snapshot = captured.catalog;
+  if (snapshot.signature === undefined) return { status: 'unsigned' };
+  const signature = snapshotSignaturePayload(snapshot, 'catalog');
+  const result = await executeSignatureCheck(
+    'status' in signature
+      ? signature
+      : { ...signature, publicKey: keyOptions.publicKey },
+  );
+  if (result.status !== 'valid') return result;
+  const time = checkManifestTime(
+    snapshot.signature,
+    timeOptions.nowMs ?? Date.now(),
+    timeOptions.clockToleranceMs,
+  );
+  return time === undefined ? { status: 'passed' } : { status: time };
+}
+
+/**
+ * Authenticates a catalog endorsement using its supported Catalog Profile.
+ * Currently implements `did-web-v1`: resolves the signer's current DID
+ * assertion key, verifies the canonical snapshot signature and time window,
+ * and requires exact, case-sensitive equality of the decoded `host.identifier`
+ * and `signature.signer` strings.
+ *
+ * `passed` establishes attribution to the declared catalog operator. Applications
+ * decide which operators to trust. `operator_identifier_missing` and
+ * `operator_mismatch` mean authentication, signature, and time checks passed.
+ *
+ * The catalog, options, and SDK configuration are captured before I/O.
+ * Structural parsing includes nested field shapes, but this does not run
+ * complete authoring validation or independently verify entry endorsements
+ * or artifacts. Nested signatures are covered as data in the root snapshot.
+ * Explicit cancellation rejects with the signal reason. Unexpected runtime
+ * or cryptographic failures also reject the promise.
+ *
+ * @throws {TypeError} If the catalog is not plain JSON or options are invalid.
+ * @throws {RangeError} If the catalog exceeds supported JSON resource limits.
+ */
+export async function checkCatalogEndorsement(
+  catalog: AICatalog,
+  options?: CatalogEndorsementCheckOptions,
+): Promise<CatalogEndorsementCheckResult> {
+  const configuration = captureSdkConfiguration();
+  const capturedOptions = snapshotProfileCheckOptions(options);
+  throwIfCanceled(capturedOptions.signal);
+  const captured = captureCatalogForEndorsement(catalog);
+  if ('status' in captured) return captured;
+  const snapshot = captured.catalog;
+  const metadata = snapshot.signature;
+  if (metadata === undefined) return { status: 'unsigned' };
+  if (metadata.profile !== 'did-web-v1')
+    return { status: 'profile_not_implemented', profile: metadata.profile };
+  const signature = snapshotSignaturePayload(snapshot, 'catalog');
+  if ('status' in signature) return signature;
+  const profile = inspectDidWebSigner(metadata.signer, signature.jws.protectedHeader);
+  if (profile instanceof Error) return { status: 'profile_check_failed', error: profile };
+  try {
+    const document = await resolveDidWeb(profile.identity, {
+      ...configuration,
+      resolutionTimeoutMs: capturedOptions.resolutionTimeoutMs,
+      maxResponseBytes: capturedOptions.maxResponseBytes,
+      ...(capturedOptions.signal === undefined ? {} : { signal: capturedOptions.signal }),
+    });
+    const publicKey = await authorizePublisherKey(document, profile.identity, profile.kid);
+    throwIfCanceled(capturedOptions.signal);
+    const result = await executeSignatureCheck({ ...signature, publicKey });
+    throwIfCanceled(capturedOptions.signal);
+    if (result.status !== 'valid') return result;
+    const time = checkManifestTime(
+      metadata,
+      capturedOptions.nowMs ?? Date.now(),
+      capturedOptions.clockToleranceMs,
+    );
+    if (time !== undefined) return { status: time };
+    // These outcomes promise an authenticated, time-accepted signature, so
+    // operator attribution must follow those checks.
+    const operator = snapshot.host?.identifier;
+    if (operator === undefined) return { status: 'operator_identifier_missing' };
+    if (operator !== profile.identity) return { status: 'operator_mismatch' };
+    return { status: 'passed' };
+  } catch (error) {
+    throwIfCanceled(capturedOptions.signal);
+    if (!(error instanceof IssuerCheckError)) throw error;
+    return { status: 'issuer_check_failed', error };
+  }
+}
+
 /**
  * Checks entry/artifact preconditions, then reports manifest declaration,
  * supplied-key signature, and time-window failures in that order.
  * An `expired` or `not_yet_valid` result means the preceding checks passed.
- * The caller selects and applies the signer profile and authenticates/authorizes the key;
+ * The caller selects and applies the signer profile and authenticates and
+ * authorizes the key for the exact claimed signer;
  * this operation performs no network requests and ignores attached manifests.
  * URL entries take their supplied artifact bytes adjacent to the entry.
  * Passing results report every declared extension digest independently.
  * Undeclared keys have no extension result.
  * An extension failure does not invalidate the artifact endorsement.
  */
-export function checkCatalogEntryTrustManifest(
+export function checkEntryEndorsementWithKey(
   entry: CatalogEntryWithData,
   manifest: TrustManifest,
-  options: CatalogEntryTrustManifestCheckOptions,
-): Promise<CatalogEntryTrustManifestCheckResult>;
-export function checkCatalogEntryTrustManifest(
+  options: EntryEndorsementWithKeyCheckOptions,
+): Promise<EntryEndorsementWithKeyCheckResult>;
+export function checkEntryEndorsementWithKey(
   entry: CatalogEntryWithUrl,
   artifactBytes: Uint8Array,
   manifest: TrustManifest,
-  options: CatalogEntryTrustManifestCheckOptions,
-): Promise<CatalogEntryTrustManifestCheckResult>;
-export async function checkCatalogEntryTrustManifest(
+  options: EntryEndorsementWithKeyCheckOptions,
+): Promise<EntryEndorsementWithKeyCheckResult>;
+export async function checkEntryEndorsementWithKey(
   entry: CatalogEntry,
   bytesOrManifest: Uint8Array | TrustManifest,
-  manifestOrOptions: TrustManifest | CatalogEntryTrustManifestCheckOptions,
-  maybeOptions?: CatalogEntryTrustManifestCheckOptions,
-): Promise<CatalogEntryTrustManifestCheckResult> {
+  manifestOrOptions: TrustManifest | EntryEndorsementWithKeyCheckOptions,
+  maybeOptions?: EntryEndorsementWithKeyCheckOptions,
+): Promise<EntryEndorsementWithKeyCheckResult> {
   const isDataCall = maybeOptions === undefined;
   const rawOptions = isDataCall ? manifestOrOptions : maybeOptions;
   const options = snapshotSignatureCheckOptions(rawOptions);
@@ -1070,44 +1261,47 @@ function snapshotTimeCheckOptions(value: object): CapturedTimeCheckOptions {
   };
 }
 
-interface CapturedEntryCheckOptions extends CapturedTimeCheckOptions {
-  contributors?: readonly string[];
-  alwaysCheckPublisherManifests: boolean;
+interface CapturedProfileCheckOptions extends CapturedTimeCheckOptions {
   signal?: AbortSignal;
   resolutionTimeoutMs: number;
   maxResponseBytes: number;
 }
 
-function snapshotEntryCheckOptions(value: unknown): CapturedEntryCheckOptions {
-  if (value === undefined)
-    return {
-      alwaysCheckPublisherManifests: false,
-      clockToleranceMs: 60_000,
-      resolutionTimeoutMs: 60_000,
-      maxResponseBytes: 16 * 1024 * 1024,
-    };
+interface CapturedEntryCheckOptions extends CapturedProfileCheckOptions {
+  contributors?: readonly string[];
+  alwaysCheckPublisherManifests: boolean;
+}
+
+function captureOptions(
+  value: unknown,
+  names: readonly string[],
+): Record<string, unknown> {
+  const options: Record<string, unknown> = Object.create(null);
+  if (value === undefined) return options;
   if (
     value === null ||
     typeof value !== 'object' ||
     Array.isArray(value)
   )
     throw new TypeError('options must be an object.');
-  const options: Record<string, unknown> = Object.create(null);
-  for (const name of [
-    'contributors',
-    'alwaysCheckPublisherManifests',
-    'clockToleranceMs',
-    'nowMs',
-    'signal',
-    'resolutionTimeoutMs',
-    'maxResponseBytes',
-  ]) {
+  for (const name of names) {
     const descriptor = Object.getOwnPropertyDescriptor(value, name);
     if (!descriptor) continue;
     if (!('value' in descriptor))
       throw new TypeError(`options.${name} must be an own data property.`);
     options[name] = descriptor.value;
   }
+  return options;
+}
+
+function snapshotProfileCheckOptions(value: unknown): CapturedProfileCheckOptions {
+  const options = captureOptions(value, [
+    'clockToleranceMs',
+    'nowMs',
+    'signal',
+    'resolutionTimeoutMs',
+    'maxResponseBytes',
+  ]);
   const resolutionTimeoutMs =
     options.resolutionTimeoutMs === undefined ? 60_000 : options.resolutionTimeoutMs;
   const maxResponseBytes =
@@ -1115,10 +1309,6 @@ function snapshotEntryCheckOptions(value: unknown): CapturedEntryCheckOptions {
       ? 16 * 1024 * 1024
       : options.maxResponseBytes;
   const timeOptions = snapshotTimeCheckOptions(options);
-  const alwaysCheckPublisherManifests =
-    options.alwaysCheckPublisherManifests === undefined
-      ? false
-      : options.alwaysCheckPublisherManifests;
   if (
     typeof resolutionTimeoutMs !== 'number' ||
     !Number.isFinite(resolutionTimeoutMs) ||
@@ -1131,6 +1321,34 @@ function snapshotEntryCheckOptions(value: unknown): CapturedEntryCheckOptions {
     maxResponseBytes <= 0
   )
     throw new TypeError('maxResponseBytes must be a positive safe integer.');
+  const signal = options.signal;
+  if (signal !== undefined) {
+    if (signal === null || typeof signal !== 'object')
+      throw new TypeError('signal must be an AbortSignal.');
+    try {
+      Object.getOwnPropertyDescriptor(
+        AbortSignal.prototype,
+        'aborted',
+      )?.get?.call(signal);
+    } catch {
+      throw new TypeError('signal must be an AbortSignal.');
+    }
+  }
+  return {
+    ...timeOptions,
+    resolutionTimeoutMs,
+    maxResponseBytes,
+    ...(signal === undefined ? {} : { signal: signal as AbortSignal }),
+  };
+}
+
+function snapshotEntryCheckOptions(value: unknown): CapturedEntryCheckOptions {
+  const common = snapshotProfileCheckOptions(value);
+  const options = captureOptions(value, ['contributors', 'alwaysCheckPublisherManifests']);
+  const alwaysCheckPublisherManifests =
+    options.alwaysCheckPublisherManifests === undefined
+      ? false
+      : options.alwaysCheckPublisherManifests;
   if (typeof alwaysCheckPublisherManifests !== 'boolean')
     throw new TypeError('alwaysCheckPublisherManifests must be a boolean.');
   let contributors: string[] | undefined;
@@ -1149,26 +1367,10 @@ function snapshotEntryCheckOptions(value: unknown): CapturedEntryCheckOptions {
       throw new TypeError('contributors must be an array of strings.');
     contributors = [...options.contributors];
   }
-  const signal = options.signal;
-  if (signal !== undefined) {
-    if (signal === null || typeof signal !== 'object')
-      throw new TypeError('signal must be an AbortSignal.');
-    try {
-      Object.getOwnPropertyDescriptor(
-        AbortSignal.prototype,
-        'aborted',
-      )?.get?.call(signal);
-    } catch {
-      throw new TypeError('signal must be an AbortSignal.');
-    }
-  }
   return {
+    ...common,
     ...(contributors === undefined ? {} : { contributors }),
     alwaysCheckPublisherManifests,
-    ...timeOptions,
-    resolutionTimeoutMs,
-    maxResponseBytes,
-    ...(signal === undefined ? {} : { signal: signal as AbortSignal }),
   };
 }
 
@@ -1182,20 +1384,20 @@ function snapshotEntryCheckOptions(value: unknown): CapturedEntryCheckOptions {
  * Undeclared keys have no extension result.
  * Applications decide required coverage.
  */
-export function checkCatalogEntry(
+export function checkEntryEndorsements(
   entry: CatalogEntryWithData,
-  options?: CatalogEntryCheckOptions,
-): Promise<CatalogEntryCheckResult>;
-export function checkCatalogEntry(
+  options?: EntryEndorsementsCheckOptions,
+): Promise<EntryEndorsementsCheckResult>;
+export function checkEntryEndorsements(
   entry: CatalogEntryWithUrl,
   artifactBytes: Uint8Array,
-  options?: CatalogEntryCheckOptions,
-): Promise<CatalogEntryCheckResult>;
-export async function checkCatalogEntry(
+  options?: EntryEndorsementsCheckOptions,
+): Promise<EntryEndorsementsCheckResult>;
+export async function checkEntryEndorsements(
   entry: CatalogEntry,
-  bytesOrOptions?: Uint8Array | CatalogEntryCheckOptions,
-  maybeOptions?: CatalogEntryCheckOptions,
-): Promise<CatalogEntryCheckResult> {
+  bytesOrOptions?: Uint8Array | EntryEndorsementsCheckOptions,
+  maybeOptions?: EntryEndorsementsCheckOptions,
+): Promise<EntryEndorsementsCheckResult> {
   const configuration = captureSdkConfiguration();
   const isDataCall = !isUint8Array(bytesOrOptions);
   if (isDataCall && maybeOptions !== undefined)

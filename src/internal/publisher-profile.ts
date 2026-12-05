@@ -78,16 +78,23 @@ export function inspectSignerProfile(
   const identity = manifest.contributor;
   if (typeof identity !== 'string')
     throw new TypeError('Trust Manifest contributor must be a string.');
+  if (manifest.signature?.signer !== identity)
+    return new Error(
+      'The signature signer must exactly equal the contributor.',
+    );
+  return inspectDidWebSigner(identity, header);
+}
+
+export function inspectDidWebSigner(
+  identity: string,
+  header: Record<string, unknown>,
+): { identity: string; kid: string } | Error {
   if (
     !identity.startsWith('did:web:') ||
     !validPublisherDomain(identity.slice('did:web:'.length))
   )
     return new Error(
       'The did:web Signer Profile requires a root DID with a supported lowercase domain.',
-    );
-  if (manifest.signature?.signer !== identity)
-    return new Error(
-      'The signature signer must exactly equal the contributor.',
     );
   for (const parameter of ['b64', 'jku', 'jwk', 'x5u', 'x5c']) {
     if (Object.hasOwn(header, parameter))

@@ -33,7 +33,7 @@ export interface LoadCatalogFromEntryOptions {
 /**
  * The result of loading a catalog from a URL entry.
  * `found` contains the final response URL and decoded body bytes before text or
- * JSON parsing, suitable for `checkCatalogEntry(entry, bytes)`.
+ * JSON parsing, suitable for `checkEntryEndorsements(entry, bytes)`.
  * `invalid_catalog` identifies the final response URL. Retrieval failures use
  * the final response URL when available, or the attempted URL or original
  * reference otherwise. Failure results do not retain body bytes.

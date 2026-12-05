@@ -1,13 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:ai-catalog-sdk:schema:ai-catalog:0fa6864998c04f9d6c88932423030b87c5b0bed5",
+  "$id": "urn:ai-catalog-sdk:schema:ai-catalog:4940f32f38142ca83327b4b0700477d172e29fa5",
   "title": "AI Catalog",
   "description": "An SDK-maintained structural schema for an AI Catalog.",
   "x-ai-catalog-specification": {
     "specVersion": "0.9",
     "status": "release-candidate",
     "source": "specification/ai-catalog.md",
-    "commit": "0fa6864998c04f9d6c88932423030b87c5b0bed5"
+    "commit": "4940f32f38142ca83327b4b0700477d172e29fa5"
   },
   "$ref": "#/$defs/AICatalog",
   "$defs": {

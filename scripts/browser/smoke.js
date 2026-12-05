@@ -58,8 +58,29 @@ await check('tampered signed content fails verification', async () => {
   equal(await sdk.checkTrustManifestSignature({ ...fixture.manifest, extensions: { changed: true } },
     signatureOptions), { status: 'invalid_signature' });
 });
+await check('catalog supplied-key context accepts the native browser key without operator attribution', async () => {
+  equal(await sdk.checkCatalogEndorsementWithKey(fixture.catalog, signatureOptions), { status: 'passed' });
+  equal(await sdk.checkCatalogEndorsementWithKey(fixture.mismatchedOperatorCatalog, signatureOptions), { status: 'passed' });
+});
+await check('catalog authentication resolves its DID over real browser HTTPS', async () => {
+  equal(await sdk.checkCatalogEndorsement(fixture.catalog, { nowMs }), { status: 'passed' });
+});
+await check('authenticated catalog roots distinguish absent and case-sensitive operator identities', async () => {
+  equal(await sdk.checkCatalogEndorsement(fixture.missingOperatorCatalog, { nowMs }), {
+    status: 'operator_identifier_missing',
+  });
+  equal(await sdk.checkCatalogEndorsement(fixture.mismatchedOperatorCatalog, { nowMs }), {
+    status: 'operator_mismatch',
+  });
+});
+await check('catalog cryptography and time failures precede operator-policy results', async () => {
+  equal(await sdk.checkCatalogEndorsement({ ...fixture.missingOperatorCatalog, future: true }, { nowMs }), {
+    status: 'invalid_signature',
+  });
+  equal(await sdk.checkCatalogEndorsement(fixture.expiredCatalog, { nowMs, clockToleranceMs: 0 }), { status: 'expired' });
+});
 await check('entry verification resolves its DID over real browser HTTPS', async () => {
-  const result = await sdk.checkCatalogEntry({ ...fixture.entry, trustManifests: [fixture.manifest] }, { nowMs });
+  const result = await sdk.checkEntryEndorsements({ ...fixture.entry, trustManifests: [fixture.manifest] }, { nowMs });
   equal(result.status, 'checked');
   equal(result.manifests.map(({ status, isPublisherEndorsement }) => ({ status, isPublisherEndorsement })),
     [{ status: 'passed', isPublisherEndorsement: true }]);
@@ -67,7 +88,7 @@ await check('entry verification resolves its DID over real browser HTTPS', async
 
 const policyKey = 'https://ai-catalog.org/extensions/policy-urls';
 await check('Node-generated selected extension digests verify in the browser', async () => {
-  const report = await sdk.checkCatalogEntry({ ...fixture.extensionEntry, trustManifests: [fixture.selectedManifest] }, { nowMs });
+  const report = await sdk.checkEntryEndorsements({ ...fixture.extensionEntry, trustManifests: [fixture.selectedManifest] }, { nowMs });
   equal(report.status, 'checked');
   const result = report.manifests[0];
   equal([result.status, result.isPublisherEndorsement], ['passed', true]);
@@ -91,7 +112,7 @@ await check('replayed manifests reuse extension hashing and retain independent b
     return digest.call(this, algorithm, bytes);
   };
   try {
-    const report = await sdk.checkCatalogEntry(entry, { nowMs });
+    const report = await sdk.checkEntryEndorsements(entry, { nowMs });
     equal(report.status, 'checked');
     equal(policyHashes, 1);
     equal(report.manifests.map(result => [result.status, result.extensionChecks[policyKey].status]),
@@ -104,7 +125,7 @@ await check('replayed manifests reuse extension hashing and retain independent b
 });
 await check('publisher extension verification checks declared keys against captured browser inputs', async () => {
   const entry = { ...structuredClone(fixture.extensionEntry), trustManifests: [fixture.extensionManifest] };
-  const pending = sdk.checkCatalogEntry(entry, { nowMs });
+  const pending = sdk.checkEntryEndorsements(entry, { nowMs });
   entry.extensions[policyKey].privacyPolicyUrl = 'https://publisher.example/replacement';
   const report = await pending;
   equal(report.status, 'checked');
@@ -120,7 +141,7 @@ await check('publisher policy URLs are selected from a real verified browser rep
   const entry = { ...fixture.extensionEntry, trustManifests: [fixture.extensionManifest] };
   const parsedPolicyUrls = policyUrlsSchema.safeParse(entry.extensions?.[policyKey]);
   equal(parsedPolicyUrls.success, true);
-  const report = await sdk.checkCatalogEntry(entry, { nowMs });
+  const report = await sdk.checkEntryEndorsements(entry, { nowMs });
   equal(report.status, 'checked');
   const policyUrlsEndorsements = report.manifests.filter(sdk.endorsesExtension(policyKey));
   equal(policyUrlsEndorsements.some(endorsement => endorsement.isPublisherEndorsement), true);
@@ -150,14 +171,14 @@ await check('policy URLs schema preserves unknown JSON and rejects malformed sib
 await check('supplied-key browser checks keep declared extension failures independent', async () => {
   const entry = structuredClone(fixture.extensionEntry);
   entry.extensions[policyKey].privacyPolicyUrl = 'https://publisher.example/replacement';
-  const changed = await sdk.checkCatalogEntryTrustManifest(entry, fixture.extensionManifest, signatureOptions);
+  const changed = await sdk.checkEntryEndorsementWithKey(entry, fixture.extensionManifest, signatureOptions);
   equal(changed.status, 'passed');
   equal(changed.extensionChecks, {
     [policyKey]: { status: 'mismatch' },
     'com.example.null': { status: 'match' },
     'com.example.absent': { status: 'not_in_entry' },
   });
-  const undeclared = await sdk.checkCatalogEntryTrustManifest(entry, fixture.manifest, signatureOptions);
+  const undeclared = await sdk.checkEntryEndorsementWithKey(entry, fixture.manifest, signatureOptions);
   equal(undeclared.status, 'passed');
   equal(undeclared.extensionChecks, {});
 });
@@ -186,7 +207,7 @@ await check('browser signing helper produces a verifiable signature', async () =
   equal(Object.hasOwn(browserManifest, 'subjectSource'), false);
 });
 await check('browser-generated selected digests pass publisher verification', async () => {
-  const report = await sdk.checkCatalogEntry({ ...fixture.extensionEntry, trustManifests: [browserManifest] }, { nowMs });
+  const report = await sdk.checkEntryEndorsements({ ...fixture.extensionEntry, trustManifests: [browserManifest] }, { nowMs });
   equal(report.status, 'checked');
   const result = report.manifests[0];
   equal([result.status, result.isPublisherEndorsement], ['passed', true]);
@@ -201,7 +222,7 @@ await check('browser signing retains explicit subjects', async () => {
   const explicitManifest = await sdk.signTrustManifest({
     contributor: fixture.extensionManifest.contributor, subject: fixture.extensionManifest.subject,
   }, createBrowserJws, { issuedAt: '2026-11-19T00:00:00Z' });
-  const result = await sdk.checkCatalogEntryTrustManifest(fixture.extensionEntry, explicitManifest, signatureOptions);
+  const result = await sdk.checkEntryEndorsementWithKey(fixture.extensionEntry, explicitManifest, signatureOptions);
   equal(result.status, 'passed');
   equal(result.extensionChecks, {
     [policyKey]: { status: 'match' },
@@ -292,20 +313,20 @@ await check('strict mode requires exposure declarations even for readable same-o
 });
 
 await check('normal mode resolves a readable DID without inspection headers', async () => {
-  const result = await sdk.checkCatalogEntry({ ...fixture.entry, trustManifests: [fixture.noExposeManifest] }, { nowMs });
+  const result = await sdk.checkEntryEndorsements({ ...fixture.entry, trustManifests: [fixture.noExposeManifest] }, { nowMs });
   equal(result.status, 'checked');
   equal(result.manifests[0].status, 'passed');
 });
 
 await check('entry verification captures configuration before asynchronous digest work', async () => {
   const entry = { ...fixture.entry, trustManifests: [fixture.noExposeManifest] };
-  const ordinaryRequest = sdk.checkCatalogEntry(entry, { nowMs });
+  const ordinaryRequest = sdk.checkEntryEndorsements(entry, { nowMs });
   sdk.configure({ requirePublicAccessHeaders: true });
   try {
     const ordinary = await ordinaryRequest;
     equal(ordinary.status, 'checked');
     equal(ordinary.manifests[0].status, 'passed');
-    const strictRequest = sdk.checkCatalogEntry(entry, { nowMs });
+    const strictRequest = sdk.checkEntryEndorsements(entry, { nowMs });
     sdk.configure({ requirePublicAccessHeaders: false });
     const strict = await strictRequest;
     equal(strict.status, 'checked');
@@ -363,10 +384,10 @@ await check('strict mode checks headers before interpreting a 404 as absence', a
     'not_found');
 });
 await check('strict mode propagates into automatic DID resolution through redirects', async () => {
-  const result = await sdk.checkCatalogEntry({ ...fixture.entry, trustManifests: [fixture.manifest] }, { nowMs });
+  const result = await sdk.checkEntryEndorsements({ ...fixture.entry, trustManifests: [fixture.manifest] }, { nowMs });
   equal(result.status, 'checked');
   equal(result.manifests[0].status, 'passed');
-  const uninspectable = await sdk.checkCatalogEntry({ ...fixture.entry, trustManifests: [fixture.noExposeManifest] }, { nowMs });
+  const uninspectable = await sdk.checkEntryEndorsements({ ...fixture.entry, trustManifests: [fixture.noExposeManifest] }, { nowMs });
   equal(uninspectable.status, 'checked');
   equal(uninspectable.manifests[0].status, 'issuer_check_failed');
 });

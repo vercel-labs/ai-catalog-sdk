@@ -2,14 +2,79 @@
 
 Verification and signing utilities are available from `ai-catalog-sdk`. Authoring validation checks a catalog’s declarations, internal consistency, and JCS input eligibility throughout the complete document. Verification checks signatures, artifact binding, and the applicable authentication and time requirements. Applications decide which endorsements satisfy their requirements.
 
-## Check a catalog entry
+## Check a catalog endorsement
 
-`checkCatalogEntry()` validates one captured entry and evaluates its selected Trust Manifests:
+`checkCatalogEndorsement()` applies the `did:web` Catalog Profile to a catalog's root signature. It resolves the signer's current DID document and selects the authorized assertion key:
 
 ```ts
-import { checkCatalogEntry } from 'ai-catalog-sdk';
+import { checkCatalogEndorsement } from 'ai-catalog-sdk';
 
-const report = await checkCatalogEntry(entryWithUrl, artifactBytes);
+const result = await checkCatalogEndorsement(catalog);
+
+if (result.status === 'passed') {
+  console.log(catalog.host?.identifier);
+}
+```
+
+A `passed` result means all of the following hold:
+
+- The selected Signer Profile authenticated `signature.signer` using its current authorized DID assertion key.
+- The signature verifies over the complete canonical catalog snapshot.
+- The endorsement satisfies its time window with the configured tolerance.
+- `host.identifier` is present and equals the authenticated `signature.signer`. The SDK compares the decoded JSON strings exactly and case-sensitively, without URI normalization.
+
+This establishes the snapshot as that declared operator's endorsement. Applications decide which operators they accept; the profile does not establish that the operator is the one expected by a particular application or bind the catalog to its retrieval URL.
+
+The root signature covers nested entries and their signatures as data. It does not independently authenticate their contributors or check their artifact endorsements. Use [entry endorsement checks](#check-a-catalog-entry) when those are required, supplying artifact bytes for URL entries.
+
+### Check a catalog endorsement with a supplied key
+
+Use `checkCatalogEndorsementWithKey()` when your application supplies the verification key and implements its own signer profile or catalog-authorization policy:
+
+```ts
+import { checkCatalogEndorsementWithKey } from 'ai-catalog-sdk';
+
+const result = await checkCatalogEndorsementWithKey(catalog, {
+  publicKey,
+  expectedAlgorithm: 'ES256',
+});
+```
+
+A `passed` result means the catalog's structure and common root signature declarations, canonical signature, and time window pass under the supplied key and algorithm. The caller selects and applies the signer profile, authenticates and authorizes the key for the exact claimed `signature.signer`, and decides its authority for the catalog. The function performs no network requests and does not compare `host.identifier` with the signer or establish operator attribution.
+
+Both catalog endorsement operations structurally parse the catalog, including nested field shapes, and validate its root signature declarations. They do not run the complete nested authoring checks of [`assertValidCatalog()`](../README.md#author-a-catalog) or independently verify nested endorsements. See [Network and time controls](#network-and-time-controls) for shared evaluation-time options and DID-resolution controls for `checkCatalogEndorsement()`.
+
+### Interpret catalog results
+
+Both catalog endorsement operations return one result directly, such as `{ status: 'passed' }`. They use the [signature failure statuses](#check-signatures-with-a-supplied-key), with `passed` replacing raw signature success after the operation's additional checks. They also return these results:
+
+| Catalog status | Meaning |
+| --- | --- |
+| `invalid_catalog` | Catalog field shapes or root signature declarations are invalid. `error` is a `CatalogParseError` or `CatalogValidationError` with path-specific `issues`. |
+| `not_yet_valid` | Issuance is later than the evaluation time plus tolerance. The preceding declaration and signature checks passed. |
+| `expired` | The evaluation time has reached expiration plus tolerance. The preceding declaration and signature checks passed. |
+| `passed` | The called catalog operation's checks passed, with the success meaning described above for that function. |
+
+`checkCatalogEndorsement()` additionally returns the following profile and operator outcomes:
+
+| Catalog status | Meaning |
+| --- | --- |
+| `profile_not_implemented` | The selected signer profile is not implemented. Includes `profile`; no fallback profile is tried. |
+| `profile_check_failed` | The root signature or JWS does not satisfy the supported signer profile. `error` explains the failure. |
+| `issuer_check_failed` | DID resolution, DID document validation, or key authorization failed. `error` explains the failure. |
+| `operator_identifier_missing` | The catalog has no `host.identifier`. |
+| `operator_mismatch` | `host.identifier` differs from the authenticated `signature.signer`. |
+
+The two operator outcomes mean signer authentication, snapshot signature verification, and time acceptance succeeded; only then does the SDK check operator attribution. A catalog without its own root signature returns `unsigned`, even if it contains signed entry manifests.
+
+## Check a catalog entry
+
+`checkEntryEndorsements()` validates one captured entry and evaluates its selected Trust Manifests:
+
+```ts
+import { checkEntryEndorsements } from 'ai-catalog-sdk';
+
+const report = await checkEntryEndorsements(entryWithUrl, artifactBytes);
 
 if (report.status === 'checked') {
   const passingManifests = report.manifests
@@ -18,9 +83,9 @@ if (report.status === 'checked') {
 }
 ```
 
-For an entry with `url`, supply the artifact bytes obtained by your application as a `Uint8Array`. For an entry with `data`, call `checkCatalogEntry(entryWithData)`; the SDK applies JCS canonicalization to `entry.data` when checking the declared digest. Signed manifests require the digest to be present.
+For an entry with `url`, supply the artifact bytes obtained by your application as a `Uint8Array`. For an entry with `data`, call `checkEntryEndorsements(entryWithData)`; the SDK applies JCS canonicalization to `entry.data` when checking the declared digest. Signed manifests require the digest to be present.
 
-The function checks the entry’s fields and declared artifact digest, then evaluates each selected Trust Manifest independently. `trustManifests` must be an array when present. A selected manifest with invalid field shapes or declarations, or an unusable signed payload, receives `invalid_manifest` without preventing the other selected manifests from being checked. Extension digest failures have their own [independent results](#check-entry-extensions). A `CatalogEntryCheckResult` with `report.status === 'checked'` can look like this:
+The function checks the entry’s fields and declared artifact digest, then evaluates each selected Trust Manifest independently. `trustManifests` must be an array when present. A selected manifest with invalid field shapes or declarations, or an unusable signed payload, receives `invalid_manifest` without preventing the other selected manifests from being checked. Extension digest failures have their own [independent results](#check-entry-extensions). An `EntryEndorsementsCheckResult` with `report.status === 'checked'` can look like this:
 
 ```ts
 {
@@ -70,7 +135,7 @@ When the entry declares a digest, the SDK checks it against the supplied artifac
 
 ### Interpret manifest results
 
-In a `checkCatalogEntry()` report, `passed` means all of the following hold:
+In a `checkEntryEndorsements()` report, `passed` means all of the following hold:
 
 - The selected signer profile authenticated the contributor.
 - The signed subject’s `identifier` and `type` equal the entry’s values.
@@ -104,7 +169,7 @@ For example, a report with passing publisher and assessor contributions can look
 }
 ```
 
-See [Check results](#check-results) for the complete status reference.
+See [Check results](#entry-check-results) for the complete status reference.
 
 ### Check entry extensions
 
@@ -141,7 +206,7 @@ This example shows how to verify and read extension data. It uses the official P
 
 ```ts
 import {
-  checkCatalogEntry,
+  checkEntryEndorsements,
   endorsesExtension,
   extensionKeys,
 } from 'ai-catalog-sdk';
@@ -150,7 +215,7 @@ import { policyUrlsSchema } from 'ai-catalog-sdk/zod';
 const parsedPolicyUrls = policyUrlsSchema.safeParse(
   entryWithUrl.extensions?.[extensionKeys.policyUrls],
 );
-const report = await checkCatalogEntry(entryWithUrl, artifactBytes);
+const report = await checkEntryEndorsements(entryWithUrl, artifactBytes);
 
 if (parsedPolicyUrls.success && report.status === 'checked') {
   const policyUrlsEndorsements = report.manifests.filter(
@@ -178,10 +243,10 @@ Malformed `extensionDigests` containers or non-string digest values produce `inv
 
 ### Select contributors
 
-Ordinary calls evaluate all contributors. Use `CatalogEntryCheckOptions` to limit which manifests are verified:
+Ordinary calls evaluate all contributors. Use `EntryEndorsementsCheckOptions` to limit which manifests are verified:
 
 ```ts
-const report = await checkCatalogEntry(entryWithUrl, artifactBytes, {
+const report = await checkEntryEndorsements(entryWithUrl, artifactBytes, {
   contributors: ['did:web:assessor.example'],
   alwaysCheckPublisherManifests: true,
 });
@@ -199,67 +264,42 @@ const report = await checkCatalogEntry(entryWithUrl, artifactBytes, {
 
 Publisher-only selection does not require such a manifest to exist: when none match, every attached manifest receives `not_checked`. If the SDK cannot derive a publisher identity from the entry identifier, the option adds no manifests to the contributor selection.
 
-### Network and time controls
+## Check an entry endorsement with a supplied key
 
-The SDK supports the [`did-web-v1` Signer Profile](https://github.com/Agent-Card/ai-catalog/blob/0fa6864998c04f9d6c88932423030b87c5b0bed5/specification/ai-catalog.md#the-did-web-signer-profile) for root `did:web` contributors using ES256. It resolves the contributor's current DID document and checks that the signing key is authorized for assertions.
-
-```ts
-const report = await checkCatalogEntry(entryWithUrl, artifactBytes, {
-  resolutionTimeoutMs: 60_000,
-  maxResponseBytes: 16 * 1024 * 1024,
-  clockToleranceMs: 60_000,
-  signal: abortController.signal,
-});
-```
-
-`resolutionTimeoutMs` sets the deadline for each DID resolution, covering DNS, redirects, and reading and parsing the response; it defaults to 60,000 ms. The decoded body limit defaults to 16 MiB. A resolution timeout or size failure becomes that manifest's `issuer_check_failed` result.
-
-Selected manifests sharing a signer reuse one DID resolution within the invocation; calls do not share a DID cache. The number of selected contributors therefore affects total latency. Use `signal` to cancel the entire operation or impose an overall deadline.
-
-Requests use HTTPS. In Node.js, the SDK rejects private-network destinations, including after redirects; browser network policies can permit private-network access.
-
-When the application-wide [`requirePublicAccessHeaders` setting](../README.md#configure-portable-network-access) is enabled, the SDK requires DID responses to include headers declaring public browser access. Missing required headers produce that manifest's `issuer_check_failed` result.
-
-`checkCatalogEntry()` accepts `nowMs`, an optional safe integer UTC epoch time in milliseconds used to evaluate the time window. When omitted, the SDK samples the machine's UTC clock near completion; `checkCatalogEntry()` applies the same instant to all selected endorsements. `clockToleranceMs` defaults to 60,000 and accepts non-negative safe integer milliseconds, including zero. Issuance beyond the tolerance produces `not_yet_valid`; reaching expiration plus tolerance produces `expired`. Tolerance does not repair an expiration that is at or before issuance. `issuedAt` remains an authenticated assertion by the signer, not an independently trusted timestamp.
-
-Entry, manifest, option, and artifact inputs are captured before asynchronous work. Later caller mutations do not change what an invocation checks. Returned manifests are the captured values. Expected verification failures return results; invalid call shapes or options, explicit cancellation, and unexpected cryptographic or runtime failures reject. Diagnostic `Error` objects can carry causes, but their message text is not a stable classification API. Branch on result discriminators.
-
-## Check a Trust Manifest with a supplied key
-
-`checkCatalogEntryTrustManifest()` checks one explicit manifest against an entry and its artifact representation using your application's verification key:
+`checkEntryEndorsementWithKey()` checks one explicit manifest against an entry and its artifact representation using your application's verification key:
 
 ```ts
-import { checkCatalogEntryTrustManifest } from 'ai-catalog-sdk';
+import { checkEntryEndorsementWithKey } from 'ai-catalog-sdk';
 
-const resultForEntryWithUrl = await checkCatalogEntryTrustManifest(
+const resultForEntryWithUrl = await checkEntryEndorsementWithKey(
   entryWithUrl,
   artifactBytes,
   manifest,
   { publicKey, expectedAlgorithm: 'ES256' },
 );
 
-const resultForEntryWithData = await checkCatalogEntryTrustManifest(
+const resultForEntryWithData = await checkEntryEndorsementWithKey(
   entryWithData,
   manifest,
   { publicKey, expectedAlgorithm: 'ES256' },
 );
 ```
 
-The manifest need not already be attached to the entry. The function validates the entry’s field shapes while ignoring its attached `trustManifests`. It then checks the entry’s declared artifact digest, followed by the supplied manifest’s field shapes, declarations and subject correspondence, signature, and time window. See the shared [check results](#check-results) for statuses and precedence.
+The manifest need not already be attached to the entry. The function validates the entry’s field shapes while ignoring its attached `trustManifests`. It then checks the entry’s declared artifact digest, followed by the supplied manifest’s field shapes, declarations and subject correspondence, signature, and time window. See the shared [check results](#entry-check-results) for statuses and precedence.
 
-A `passed` result means those checks passed under the caller-selected key. It also includes the same independent [`extensionChecks`](#check-entry-extensions) as `checkCatalogEntry()`. A `not_yet_valid` or `expired` result means the preceding declaration, signature, and binding checks passed.
+A `passed` result means those checks passed under the caller-selected key. It also includes the same independent [`extensionChecks`](#check-entry-extensions) as `checkEntryEndorsements()`. A `not_yet_valid` or `expired` result means the preceding declaration, signature, and binding checks passed.
 
-This utility performs no network requests. The caller is responsible for selecting and applying the signer profile and authenticating and authorizing the supplied key. It accepts the same [`nowMs` and `clockToleranceMs` controls](#network-and-time-controls) as `checkCatalogEntry()`. Invalid call shapes or options and unexpected runtime failures reject, as with that operation.
+This utility performs no network requests. The caller is responsible for selecting and applying the signer profile and authenticating and authorizing the supplied key. It accepts the same [`nowMs` and `clockToleranceMs` controls](#network-and-time-controls) as `checkEntryEndorsements()`. Invalid call shapes or options and unexpected runtime failures reject, as with that operation.
 
-## Check results
+## Entry check results
 
-`checkCatalogEntry()` returns entry-precheck failures directly, or a `checked` report containing the individual results in `manifests`. After the entry prechecks pass, a failure result for one manifest does not stop `checkCatalogEntry()` from checking the other selected manifests.
+`checkEntryEndorsements()` returns entry-precheck failures directly, or a `checked` report containing the individual results in `manifests`. After the entry prechecks pass, a failure result for one manifest does not stop `checkEntryEndorsements()` from checking the other selected manifests.
 
 In a `checked` report, `report.manifests[i].manifest` has type `JsonValue` for `invalid_manifest` and `not_checked`, and type `TrustManifest` for all other manifest statuses.
 
-For a single explicit manifest, `checkCatalogEntryTrustManifest()` returns one result directly.
+For a single explicit manifest, `checkEntryEndorsementWithKey()` returns one result directly.
 
-The table below describes each status and shows where it appears in each function’s return value. Each pair gives the field for `checkCatalogEntry()` first and for `checkCatalogEntryTrustManifest()` second. `—` means that function does not return the status. Rows follow failure precedence within the applicable checks.
+The table below describes each status and shows where it appears in each function’s return value. Each pair gives the field for `checkEntryEndorsements()` first and for `checkEntryEndorsementWithKey()` second. `—` means that function does not return the status. Rows follow failure precedence within the applicable checks.
 
 | Status | Result fields | Description |
 | --- | --- | --- |
@@ -282,7 +322,32 @@ The table below describes each status and shows where it appears in each functio
 | `passed` | `manifests[i].status` / `status` | The manifest passed the preceding checks. Results in [`extensionChecks`](#check-entry-extensions) do not affect this status. |
 | `checked` | `status` / — | The entry report completed, and `manifests` contains its individual outcomes. This can include no passing contributions or no manifests. |
 
-`checkCatalogEntry()` selects and applies the supported signer profile and authenticates and authorizes the verification key. With `checkCatalogEntryTrustManifest()`, the caller selects and applies the signer profile and authenticates and authorizes the supplied key. Neither establishes claim accuracy, publisher reputation, attestation validity, or artifact safety. These operations do not authenticate the surrounding catalog or validate the artifact’s format-specific schema.
+`checkEntryEndorsements()` selects and applies the supported signer profile and authenticates and authorizes the verification key. With `checkEntryEndorsementWithKey()`, the caller selects and applies the signer profile and authenticates and authorizes the supplied key. Neither establishes claim accuracy, publisher reputation, attestation validity, or artifact safety. These operations do not authenticate the surrounding catalog or validate the artifact’s format-specific schema.
+
+## Network and time controls
+
+`checkCatalogEndorsement()` and `checkEntryEndorsements()` support the [`did-web-v1` Signer Profile](https://github.com/Agent-Card/ai-catalog/blob/4940f32f38142ca83327b4b0700477d172e29fa5/specification/ai-catalog.md#the-did-web-signer-profile) for root `did:web` signers using ES256. The SDK resolves the signer's current DID document and checks that the signing key is authorized for assertions. Both functions accept DID-resolution controls; for example, configure entry checks with:
+
+```ts
+const report = await checkEntryEndorsements(entryWithUrl, artifactBytes, {
+  resolutionTimeoutMs: 60_000,
+  maxResponseBytes: 16 * 1024 * 1024,
+  clockToleranceMs: 60_000,
+  signal: abortController.signal,
+});
+```
+
+`resolutionTimeoutMs` sets the deadline for each DID resolution, covering DNS, redirects, and reading and parsing the response; it defaults to 60,000 ms. The decoded body limit defaults to 16 MiB. A resolution timeout or size failure becomes `issuer_check_failed` for the catalog or affected manifest.
+
+Calls do not share a DID cache. Within a `checkEntryEndorsements()` invocation, selected manifests sharing a signer reuse one DID resolution. The number of selected contributors therefore affects total latency. Use `signal` to cancel the entire operation or impose an overall deadline.
+
+Requests use HTTPS. In Node.js, the SDK rejects private-network destinations, including after redirects; browser network policies can permit private-network access.
+
+When the application-wide [`requirePublicAccessHeaders` setting](../README.md#configure-portable-network-access) is enabled, the SDK requires DID responses to include headers declaring public browser access. Missing required headers produce `issuer_check_failed` for the catalog or affected manifest.
+
+All catalog and entry endorsement operations accept `nowMs`, an optional safe integer UTC epoch time in milliseconds used to evaluate the time window. When omitted, the SDK samples the machine's UTC clock near completion; `checkEntryEndorsements()` applies the same instant to all selected endorsements. `clockToleranceMs` defaults to 60,000 and accepts non-negative safe integer milliseconds, including zero. Issuance beyond the tolerance produces `not_yet_valid`; reaching expiration plus tolerance produces `expired`. Tolerance does not repair an expiration that is at or before issuance. `issuedAt` is an authenticated assertion by the signer, not an independently trusted timestamp.
+
+Inputs are captured before asynchronous work. Later caller mutations do not change what an invocation checks. Returned manifests are the captured values. Expected verification failures return results; invalid call shapes or options, explicit cancellation, and unexpected cryptographic or runtime failures reject. Diagnostic `Error` objects can carry causes, but their message text is not a stable classification API. Branch on result discriminators.
 
 ## Check signatures with a supplied key
 

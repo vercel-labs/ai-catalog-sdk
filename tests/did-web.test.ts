@@ -52,7 +52,7 @@ import { fetchHttpsResource, HttpFetchError } from '../src/internal/http-fetch.j
 import { IssuerCheckError } from '../src/internal/publisher-profile.js';
 import {
   canonicalizeJsonValueToBytes,
-  checkCatalogEntry,
+  checkEntryEndorsements,
   createTrustManifestSignaturePayload,
 } from '../src/verification.js';
 import type { CatalogEntryWithData } from '../src/types.js';
@@ -177,12 +177,12 @@ describe('native did:web transport', () => {
       }],
     };
     respond = (_request, response) => response.end(JSON.stringify(did));
-    await expect(checkCatalogEntry(entry)).resolves.toMatchObject({
+    await expect(checkEntryEndorsements(entry)).resolves.toMatchObject({
       status: 'checked',
       manifests: [{ status: 'passed', isPublisherEndorsement: true, extensionChecks: {} }],
     });
     configure({ requirePublicAccessHeaders: true });
-    const contracted = checkCatalogEntry(entry);
+    const contracted = checkEntryEndorsements(entry);
     configure({ requirePublicAccessHeaders: false });
     await expect(contracted).resolves.toMatchObject({
       status: 'checked', manifests: [{ status: 'issuer_check_failed' }],
@@ -192,12 +192,12 @@ describe('native did:web transport', () => {
       'access-control-allow-origin': '*',
       'access-control-expose-headers': 'Access-Control-Allow-Origin, Access-Control-Expose-Headers',
     }).end(JSON.stringify(did));
-    await expect(checkCatalogEntry(entry)).resolves.toMatchObject({
+    await expect(checkEntryEndorsements(entry)).resolves.toMatchObject({
       status: 'checked', manifests: [{ status: 'passed', isPublisherEndorsement: true, extensionChecks: {} }],
     });
     configure({ requirePublicAccessHeaders: false });
     did.assertionMethod = [];
-    await expect(checkCatalogEntry(entry)).resolves.toMatchObject({
+    await expect(checkEntryEndorsements(entry)).resolves.toMatchObject({
       status: 'checked',
       manifests: [{ status: 'issuer_check_failed' }],
     });

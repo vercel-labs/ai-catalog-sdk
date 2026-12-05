@@ -47,7 +47,7 @@ import { loadCatalogFromEntry } from '../src/loading.js';
 import { configure } from '../src/configure.js';
 import type { CatalogEntry, CatalogEntryWithData, CatalogEntryWithUrl } from '../src/types.js';
 import { CatalogParseError } from '../src/types.js';
-import { checkCatalogEntry, createDigest } from '../src/verification.js';
+import { checkEntryEndorsements, createDigest } from '../src/verification.js';
 
 const url = 'https://publisher.example/catalog.json';
 const catalogType = 'application/ai-catalog+json';
@@ -197,8 +197,8 @@ describe('loadCatalogFromEntry', () => {
     expect(result).toMatchObject({ status: 'found', catalog: document, url });
     if (result.status !== 'found') throw new Error('Expected a loaded catalog.');
     expect([...result.bytes]).toEqual([...bytes]);
-    await expect(checkCatalogEntry(entry, result.bytes)).resolves.toEqual({ status: 'checked', manifests: [] });
-    await expect(checkCatalogEntry(entry, new TextEncoder().encode(JSON.stringify(result.catalog))))
+    await expect(checkEntryEndorsements(entry, result.bytes)).resolves.toEqual({ status: 'checked', manifests: [] });
+    await expect(checkEntryEndorsements(entry, new TextEncoder().encode(JSON.stringify(result.catalog))))
       .resolves.toEqual({ status: 'artifact_digest_mismatch' });
     expect(requests).toEqual([url]);
   });
@@ -208,7 +208,7 @@ describe('loadCatalogFromEntry', () => {
     const entry: CatalogEntryWithData = { identifier: 'inline', type: catalogType, data: document };
     const result = await loadCatalogFromEntry(entry);
     expect(result).toEqual({ status: 'found', catalog: document });
-    await expect(checkCatalogEntry({ ...entry, digest: await createDigest(entry.data) })).resolves.toEqual({
+    await expect(checkEntryEndorsements({ ...entry, digest: await createDigest(entry.data) })).resolves.toEqual({
       status: 'checked', manifests: [],
     });
     expect(requests).toEqual([]);

@@ -17,10 +17,10 @@ import {
 } from '../src/index.js';
 import {
   canonicalizeJsonValueToBytes,
-  checkCatalogEntryTrustManifest,
+  checkEntryEndorsementWithKey,
   createTrustManifestSignaturePayload,
   DigestAlgorithmUnavailableError,
-  type CatalogEntryTrustManifestCheckOptions,
+  type EntryEndorsementWithKeyCheckOptions,
 } from '../src/verification.js';
 
 const trustedKeys = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
@@ -67,7 +67,7 @@ function signManifest(
     },
   };
 }
-function optionsFor(): CatalogEntryTrustManifestCheckOptions {
+function optionsFor(): EntryEndorsementWithKeyCheckOptions {
   return {
     publicKey: trustedKeys.publicKey.toCryptoKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']),
     expectedAlgorithm: 'ES256',
@@ -115,14 +115,14 @@ function dataFixture(data: JsonValue, fields: Partial<TrustSubject> = {}) {
   };
 }
 
-describe('checkCatalogEntryTrustManifest', () => {
+describe('checkEntryEndorsementWithKey', () => {
   it('checks exact caller-supplied byte range against an explicit, unattached manifest', async () => {
     const backing = new Uint8Array([255, 116, 101, 115, 116, 0]);
     const bytes = backing.subarray(1, 5);
     const { entry, manifest } = urlFixture(bytes);
     expect(entry.trustManifests).toBeUndefined();
     await expect(
-      checkCatalogEntryTrustManifest(entry, bytes, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, bytes, manifest, optionsFor()),
     ).resolves.toEqual({ status: 'passed', extensionChecks: {} });
   });
   it.each([
@@ -134,13 +134,13 @@ describe('checkCatalogEntryTrustManifest', () => {
       digest: digest(bytes, algorithm),
     });
     await expect(
-      checkCatalogEntryTrustManifest(entry, bytes, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, bytes, manifest, optionsFor()),
     ).resolves.toEqual({ status: 'passed', extensionChecks: {} });
   });
   it('JCS-canonicalizes inline data', async () => {
     const { entry, manifest } = dataFixture({ b: 2, a: 1 });
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, manifest, optionsFor()),
     ).resolves.toEqual({ status: 'passed', extensionChecks: {} });
   });
   it('checks every declared extension with arbitrary JSON values', async () => {
@@ -164,7 +164,7 @@ describe('checkCatalogEntryTrustManifest', () => {
       ])),
     });
     entry.extensions = extensions;
-    const result = await checkCatalogEntryTrustManifest(entry, bytes, manifest, optionsFor());
+    const result = await checkEntryEndorsementWithKey(entry, bytes, manifest, optionsFor());
     expect(result).toEqual({
       status: 'passed',
       extensionChecks: Object.fromEntries(declared.map(([key]) => [key, { status: 'match' }])),
@@ -189,7 +189,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     entry.extensions = {
       [key]: value, 'example.com/null': null, 'example.com/invalid': null, 'example.com/unbound': true,
     };
-    await expect(checkCatalogEntryTrustManifest(entry, manifest, optionsFor())).resolves.toEqual({
+    await expect(checkEntryEndorsementWithKey(entry, manifest, optionsFor())).resolves.toEqual({
       status: 'passed',
       extensionChecks: {
         [key]: { status: 'match' },
@@ -205,7 +205,7 @@ describe('checkCatalogEntryTrustManifest', () => {
   it.each([undefined, {}])('reports no extension checks when extensionDigests is %j', async (extensionDigests) => {
     const { entry, manifest } = dataFixture(null, extensionDigests === undefined ? {} : { extensionDigests });
     entry.extensions = { 'example.com/present': null, 'example.com/unbound': '\ud800', constructor: true };
-    await expect(checkCatalogEntryTrustManifest(entry, manifest, optionsFor())).resolves.toEqual({
+    await expect(checkEntryEndorsementWithKey(entry, manifest, optionsFor())).resolves.toEqual({
       status: 'passed', extensionChecks: {},
     });
   });
@@ -215,7 +215,7 @@ describe('checkCatalogEntryTrustManifest', () => {
       extensionDigests: { [key]: digest(canonicalizeJsonValueToBytes(value)) },
     });
     entry.extensions = { [key]: value };
-    await expect(checkCatalogEntryTrustManifest(entry, manifest, optionsFor())).resolves.toEqual({
+    await expect(checkEntryEndorsementWithKey(entry, manifest, optionsFor())).resolves.toEqual({
       status: 'passed', extensionChecks: { [key]: { status: 'match' } },
     });
   });
@@ -227,11 +227,11 @@ describe('checkCatalogEntryTrustManifest', () => {
     Object.defineProperty(entry.extensions, 'example.com/value', {
       configurable: true, enumerable: true, value: undefined,
     });
-    await expect(checkCatalogEntryTrustManifest(entry, manifest, optionsFor())).rejects.toBeInstanceOf(TypeError);
+    await expect(checkEntryEndorsementWithKey(entry, manifest, optionsFor())).rejects.toBeInstanceOf(TypeError);
     let value: JsonValue = null;
     for (let depth = 0; depth < 130; depth += 1) value = { nested: value };
     entry.extensions = { 'example.com/value': value };
-    await expect(checkCatalogEntryTrustManifest(entry, manifest, optionsFor())).rejects.toBeInstanceOf(RangeError);
+    await expect(checkEntryEndorsementWithKey(entry, manifest, optionsFor())).rejects.toBeInstanceOf(RangeError);
   });
   it('isolates extension failures while retaining successful artifact and sibling checks', async () => {
     const expected = digest(canonicalizeJsonValueToBytes({ accepted: true }));
@@ -256,7 +256,7 @@ describe('checkCatalogEntryTrustManifest', () => {
       invalidValue: { nested: ['\ud800'] },
       invalidMember: { '\ud800': true },
     };
-    await expect(checkCatalogEntryTrustManifest(entry, manifest, optionsFor())).resolves.toEqual({
+    await expect(checkEntryEndorsementWithKey(entry, manifest, optionsFor())).resolves.toEqual({
       status: 'passed',
       extensionChecks: {
         match: { status: 'match' },
@@ -280,7 +280,7 @@ describe('checkCatalogEntryTrustManifest', () => {
       extensionDigests: { 'example.com/signed': digest(canonicalizeJsonValueToBytes(value)) },
     });
     entry.extensions = { 'example.com/signed': value };
-    await expect(checkCatalogEntryTrustManifest(entry, manifest, optionsFor())).resolves.toEqual({
+    await expect(checkEntryEndorsementWithKey(entry, manifest, optionsFor())).resolves.toEqual({
       status: 'passed',
       extensionChecks: { 'example.com/signed': { status: 'match' } },
     });
@@ -290,7 +290,7 @@ describe('checkCatalogEntryTrustManifest', () => {
       { ...value, additionalSignatures: [{ jws: 'changed' }] },
     ]) {
       entry.extensions['example.com/signed'] = changed;
-      await expect(checkCatalogEntryTrustManifest(entry, manifest, optionsFor())).resolves.toEqual({
+      await expect(checkEntryEndorsementWithKey(entry, manifest, optionsFor())).resolves.toEqual({
         status: 'passed', extensionChecks: { 'example.com/signed': { status: 'mismatch' } },
       });
     }
@@ -298,7 +298,7 @@ describe('checkCatalogEntryTrustManifest', () => {
   it.each([null, [], false, 'sha256:00', { 'example.com/value': 42 }])('reports malformed extensionDigests %j as structural manifest failure', async (extensionDigests) => {
     const { entry, manifest } = dataFixture(null);
     Object.defineProperty(manifest.subject, 'extensionDigests', { enumerable: true, value: extensionDigests });
-    await expect(checkCatalogEntryTrustManifest(entry, manifest, optionsFor())).resolves.toEqual({
+    await expect(checkEntryEndorsementWithKey(entry, manifest, optionsFor())).resolves.toEqual({
       status: 'invalid_manifest', error: expect.any(CatalogValidationError),
     });
   });
@@ -309,7 +309,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     entry.extensions = { 'example.com/value': false };
     if (!manifest.subject?.extensionDigests) throw new Error('Expected extension digests');
     manifest.subject.extensionDigests['example.com/value'] = digest(canonicalizeJsonValueToBytes(false));
-    await expect(checkCatalogEntryTrustManifest(entry, manifest, optionsFor())).resolves.toEqual({
+    await expect(checkEntryEndorsementWithKey(entry, manifest, optionsFor())).resolves.toEqual({
       status: 'invalid_signature',
     });
   });
@@ -331,7 +331,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     try {
       for (const [candidate, status] of cases) {
         digestCall.mockClear();
-        await expect(checkCatalogEntryTrustManifest(entry, candidate, {
+        await expect(checkEntryEndorsementWithKey(entry, candidate, {
           ...optionsFor(), clockToleranceMs: 0,
         })).resolves.toEqual({ status });
         if (status !== 'expired' && status !== 'not_yet_valid')
@@ -356,7 +356,7 @@ describe('checkCatalogEntryTrustManifest', () => {
       return digestBackend(algorithm, data);
     });
     try {
-      const pending = checkCatalogEntryTrustManifest(entry, manifest, optionsFor());
+      const pending = checkEntryEndorsementWithKey(entry, manifest, optionsFor());
       await expect(pending).rejects.toBeInstanceOf(DigestAlgorithmUnavailableError);
       await expect(pending).rejects.toMatchObject({ algorithm: 'sha384', cause });
     } finally {
@@ -381,7 +381,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     });
     try {
       const { nowMs: _nowMs, ...options } = optionsFor();
-      await expect(checkCatalogEntryTrustManifest(entry, candidate, {
+      await expect(checkEntryEndorsementWithKey(entry, candidate, {
         ...options, clockToleranceMs: 0,
       })).resolves.toEqual({ status: 'expired' });
       expect(digestCall.mock.calls.some(([algorithm]) => algorithm === 'SHA-384')).toBe(true);
@@ -397,7 +397,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     manifest.signature.expiresAt = '2001-01-01T00:00:00Z';
     const signed = signManifest(manifest);
     await expect(
-      checkCatalogEntryTrustManifest(entry, signed, {
+      checkEntryEndorsementWithKey(entry, signed, {
         ...optionsFor(),
         nowMs: Date.parse('2000-06-01T00:00:00Z'),
       }),
@@ -411,7 +411,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     const { entry, manifest } = dataFixture(null);
     manifest.signature = { ...metadata, ...fields, jws: 'not-a-jws' };
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, manifest, optionsFor()),
     ).resolves.toMatchObject({
       status: 'invalid_manifest',
       error: expect.any(CatalogValidationError),
@@ -420,11 +420,11 @@ describe('checkCatalogEntryTrustManifest', () => {
   it('rejects empty manifests while allowing unsigned substantive metadata', async () => {
     const { entry } = dataFixture(null);
     await expect(
-      checkCatalogEntryTrustManifest(entry, { contributor }, optionsFor()),
+      checkEntryEndorsementWithKey(entry, { contributor }, optionsFor()),
     ).resolves.toMatchObject({ status: 'invalid_manifest' });
     for (const value of [true, '\ud800'])
       await expect(
-        checkCatalogEntryTrustManifest(entry, {
+        checkEntryEndorsementWithKey(entry, {
           contributor,
           extensions: { 'example.com': value },
         }, optionsFor()),
@@ -442,13 +442,13 @@ describe('checkCatalogEntryTrustManifest', () => {
     });
     for (const candidate of [future, expired])
       await expect(
-        checkCatalogEntryTrustManifest(entry, candidate, optionsFor()),
+        checkEntryEndorsementWithKey(entry, candidate, optionsFor()),
       ).resolves.toEqual({ status: 'passed', extensionChecks: {} });
     await expect(
-      checkCatalogEntryTrustManifest(entry, future, { ...optionsFor(), clockToleranceMs: 0 }),
+      checkEntryEndorsementWithKey(entry, future, { ...optionsFor(), clockToleranceMs: 0 }),
     ).resolves.toEqual({ status: 'not_yet_valid' });
     await expect(
-      checkCatalogEntryTrustManifest(entry, expired, { ...optionsFor(), clockToleranceMs: 0 }),
+      checkEntryEndorsementWithKey(entry, expired, { ...optionsFor(), clockToleranceMs: 0 }),
     ).resolves.toEqual({ status: 'expired' });
   });
   it('reports temporal rejection only after signature and artifact binding succeed', async () => {
@@ -459,15 +459,15 @@ describe('checkCatalogEntryTrustManifest', () => {
       signature: { ...metadata, expiresAt: '2001-01-01T00:00:00Z', issuedAt: '2000-01-01T00:00:00Z', jws: '' },
     });
     await expect(
-      checkCatalogEntryTrustManifest(entry, bytes, expired, {
+      checkEntryEndorsementWithKey(entry, bytes, expired, {
         ...optionsFor(), publicKey: otherKeys.publicKey.toCryptoKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']),
       }),
     ).resolves.toEqual({ status: 'invalid_signature' });
     await expect(
-      checkCatalogEntryTrustManifest(entry, new Uint8Array([0]), expired, optionsFor()),
+      checkEntryEndorsementWithKey(entry, new Uint8Array([0]), expired, optionsFor()),
     ).resolves.toEqual({ status: 'artifact_digest_mismatch' });
     await expect(
-      checkCatalogEntryTrustManifest(entry, bytes, expired, optionsFor()),
+      checkEntryEndorsementWithKey(entry, bytes, expired, optionsFor()),
     ).resolves.toEqual({ status: 'expired' });
   });
   it('reports the entry artifact failure before malformed manifest declarations', async () => {
@@ -476,7 +476,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     if (!manifest.signature) throw new Error('Expected signature');
     manifest.signature.issuedAt = 'yesterday';
     await expect(
-      checkCatalogEntryTrustManifest(entry, new Uint8Array([0]), manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, new Uint8Array([0]), manifest, optionsFor()),
     ).resolves.toEqual({ status: 'artifact_digest_mismatch' });
   });
   it.each([
@@ -493,7 +493,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     const { entry, manifest } = urlFixture(bytes);
     Object.defineProperty(entry, property, { enumerable: true, value });
     manifest.signature = { ...metadata, jws: 'not-a-jws' };
-    const result = await checkCatalogEntryTrustManifest(
+    const result = await checkEntryEndorsementWithKey(
       entry, new Uint8Array([0]), manifest, optionsFor(),
     );
     expect(result).toMatchObject({
@@ -505,7 +505,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     const { entry, manifest } = urlFixture(bytes);
     Object.defineProperty(entry, 'url', { enumerable: true, value: url });
     await expect(
-      checkCatalogEntryTrustManifest(entry, bytes, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, bytes, manifest, optionsFor()),
     ).resolves.toMatchObject({
       status: 'invalid_entry', error: expect.any(CatalogParseError),
     });
@@ -517,12 +517,12 @@ describe('checkCatalogEntryTrustManifest', () => {
       enumerable: true, value: 'https://example.com/artifact',
     });
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, manifest, optionsFor()),
     ).resolves.toMatchObject({
       status: 'invalid_entry', error: expect.any(CatalogParseError),
     });
     await expect(
-      checkCatalogEntryTrustManifest(
+      checkEntryEndorsementWithKey(
         entry as unknown as CatalogEntryWithUrl,
         new Uint8Array([0]), manifest, optionsFor(),
       ),
@@ -534,14 +534,14 @@ describe('checkCatalogEntryTrustManifest', () => {
     const { entry, manifest } = dataFixture(null);
     Object.defineProperty(entry, 'tags', { enumerable: true, value: 1 });
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifest, {
+      checkEntryEndorsementWithKey(entry, manifest, {
         ...optionsFor(), clockToleranceMs: -1,
       }),
     ).rejects.toThrow(TypeError);
   });
   it.each([null, [], 1, { contributor, subject: null }])('reports explicit manifest shape %j as invalid_manifest without returning a manifest', async (candidate) => {
     const { entry } = dataFixture(null);
-    const result = await checkCatalogEntryTrustManifest(
+    const result = await checkEntryEndorsementWithKey(
       entry, candidate as unknown as TrustManifest, optionsFor(),
     );
     expect(result).toEqual({
@@ -560,10 +560,10 @@ describe('checkCatalogEntryTrustManifest', () => {
       enumerable: true, value: attached,
     });
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, manifest, optionsFor()),
     ).resolves.toEqual({ status: 'passed', extensionChecks: {} });
     await expect(
-      checkCatalogEntryTrustManifest(entry, { contributor }, optionsFor()),
+      checkEntryEndorsementWithKey(entry, { contributor }, optionsFor()),
     ).resolves.toEqual({
       status: 'invalid_manifest', error: expect.any(CatalogValidationError),
     });
@@ -588,7 +588,7 @@ describe('checkCatalogEntryTrustManifest', () => {
         enumerable: true, value: attached,
       });
       await expect(
-        checkCatalogEntryTrustManifest(entry, manifest, optionsFor()),
+        checkEntryEndorsementWithKey(entry, manifest, optionsFor()),
       ).resolves.toEqual({ status: 'passed', extensionChecks: {} });
     }
     const { entry, manifest } = dataFixture(null);
@@ -600,7 +600,7 @@ describe('checkCatalogEntryTrustManifest', () => {
       },
     });
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, manifest, optionsFor()),
     ).resolves.toEqual({ status: 'passed', extensionChecks: {} });
     expect(reads).toBe(0);
   });
@@ -608,7 +608,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     const { entry, manifest } = dataFixture(null);
     manifest.extensions = { 'example.com': '\ud800' };
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, manifest, optionsFor()),
     ).resolves.toMatchObject({
       status: 'invalid_manifest',
       error: expect.any(CatalogValidationError),
@@ -624,7 +624,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     try {
       const { nowMs: _nowMs, ...options } = optionsFor();
       options.clockToleranceMs = 0;
-      const pending = checkCatalogEntryTrustManifest(entry, candidate, options);
+      const pending = checkEntryEndorsementWithKey(entry, candidate, options);
       clock.mockReturnValue(Date.parse('2026-10-31T12:00:00Z'));
       await expect(pending).resolves.toEqual({ status: 'expired' });
     } finally {
@@ -638,7 +638,7 @@ describe('checkCatalogEntryTrustManifest', () => {
       signature: { ...metadata, issuedAt: '1960-01-01T00:00:00Z', expiresAt: '1971-01-01T00:00:00Z', jws: '' },
     });
     await expect(
-      checkCatalogEntryTrustManifest(entry, candidate, {
+      checkEntryEndorsementWithKey(entry, candidate, {
         ...optionsFor(), nowMs: Date.parse(instant), clockToleranceMs: 0,
       }),
     ).resolves.toEqual({ status: 'passed', extensionChecks: {} });
@@ -653,7 +653,7 @@ describe('checkCatalogEntryTrustManifest', () => {
   ])('rejects invalid check options: %j', async (timeOptions) => {
     const { entry, manifest } = dataFixture(null);
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifest, { ...optionsFor(), ...timeOptions } as CatalogEntryTrustManifestCheckOptions),
+      checkEntryEndorsementWithKey(entry, manifest, { ...optionsFor(), ...timeOptions } as EntryEndorsementWithKeyCheckOptions),
     ).rejects.toBeInstanceOf(TypeError);
   });
   it('reports signature failures directly', async () => {
@@ -687,7 +687,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     ];
     for (const [candidate, expected] of cases) {
       await expect(
-        checkCatalogEntryTrustManifest(entry, bytes, candidate, optionsFor()),
+        checkEntryEndorsementWithKey(entry, bytes, candidate, optionsFor()),
       ).resolves.toEqual(expected);
     }
   });
@@ -700,7 +700,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     });
     manifest.signature = { ...metadata, jws: 'not-a-jws' };
     await expect(
-      checkCatalogEntryTrustManifest(entry, bytes, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, bytes, manifest, optionsFor()),
     ).resolves.toMatchObject({
       status: 'invalid_manifest',
       error: expect.any(CatalogValidationError),
@@ -709,7 +709,7 @@ describe('checkCatalogEntryTrustManifest', () => {
   it('rejects a signed manifest without a subject before signature verification', async () => {
     const { entry } = dataFixture(null);
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifestFor(), optionsFor()),
+      checkEntryEndorsementWithKey(entry, manifestFor(), optionsFor()),
     ).resolves.toMatchObject({
       status: 'invalid_manifest',
       error: expect.any(CatalogValidationError),
@@ -722,7 +722,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     const bytes = new TextEncoder().encode('test');
     const { entry, manifest } = urlFixture(bytes, { [field]: value });
     await expect(
-      checkCatalogEntryTrustManifest(entry, bytes, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, bytes, manifest, optionsFor()),
     ).resolves.toMatchObject({
       status: 'invalid_manifest',
       error: expect.any(CatalogValidationError),
@@ -743,7 +743,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     );
     if (entryVersion !== undefined) entry.version = entryVersion;
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, manifest, optionsFor()),
     ).resolves.toMatchObject(
       status === 'passed'
         ? { status }
@@ -755,7 +755,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     if (!manifest.subject) throw new Error('Expected subject');
     manifest.subject.digest = digest(new Uint8Array([1]));
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, manifest, optionsFor()),
     ).resolves.toMatchObject({
       status: 'invalid_manifest',
       error: expect.any(CatalogValidationError),
@@ -765,7 +765,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     const { entry, manifest } = dataFixture(null);
     delete entry.digest;
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, manifest, optionsFor()),
     ).resolves.toMatchObject({
       status: 'invalid_manifest',
       error: expect.any(CatalogValidationError),
@@ -777,7 +777,7 @@ describe('checkCatalogEntryTrustManifest', () => {
       Record<string, JsonValue>;
     subject.url = 'https://different.example/mirror';
     await expect(
-      checkCatalogEntryTrustManifest(
+      checkEntryEndorsementWithKey(
         entry,
         signManifest(manifest),
         optionsFor(),
@@ -800,7 +800,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     const bytes = new TextEncoder().encode('test');
     const { entry, manifest } = urlFixture(bytes, { digest: value as string });
     await expect(
-      checkCatalogEntryTrustManifest(entry, bytes, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, bytes, manifest, optionsFor()),
     ).resolves.toEqual(expected);
   });
   it('captures inline data, entry coordinates, manifest, and options before yielding', async () => {
@@ -813,7 +813,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     entry.tags = ['original'];
     entry.publisher = { identifier: contributor, displayName: 'Original' };
     const options = optionsFor();
-    const pending = checkCatalogEntryTrustManifest(entry, manifest, options);
+    const pending = checkEntryEndorsementWithKey(entry, manifest, options);
     extension.nested.values[0] = 'mutated';
     entry.extensions = {};
     data.nested.value = 'mutated';
@@ -845,7 +845,7 @@ describe('checkCatalogEntryTrustManifest', () => {
   it('hashes URL bytes and captures context before yielding', async () => {
     const bytes = new TextEncoder().encode('test');
     const { entry, manifest } = urlFixture(bytes);
-    const pending = checkCatalogEntryTrustManifest(
+    const pending = checkEntryEndorsementWithKey(
       entry,
       bytes,
       manifest,
@@ -874,7 +874,7 @@ describe('checkCatalogEntryTrustManifest', () => {
       },
     });
     await expect(
-      checkCatalogEntryTrustManifest(entry, bytes, manifest, {
+      checkEntryEndorsementWithKey(entry, bytes, manifest, {
         publicKey: key,
         expectedAlgorithm: 'ES256',
       }),
@@ -895,7 +895,7 @@ describe('checkCatalogEntryTrustManifest', () => {
       },
     });
     await expect(
-      checkCatalogEntryTrustManifest(entry, bytes, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, bytes, manifest, optionsFor()),
     ).resolves.toEqual({ status: 'passed', extensionChecks: {} });
     expect(reads).toBe(0);
   });
@@ -919,7 +919,7 @@ describe('checkCatalogEntryTrustManifest', () => {
       },
     });
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, manifest, optionsFor()),
     ).rejects.toThrow(TypeError);
     expect(reads).toBe(0);
   });
@@ -944,7 +944,7 @@ describe('checkCatalogEntryTrustManifest', () => {
         writable: true,
         value,
       });
-      const pending = checkCatalogEntryTrustManifest(entry, manifest, optionsFor());
+      const pending = checkEntryEndorsementWithKey(entry, manifest, optionsFor());
       if (value !== undefined)
         await expect(pending).resolves.toMatchObject({
           status: location === 'entry' ? 'invalid_entry' : 'invalid_manifest',
@@ -959,7 +959,7 @@ describe('checkCatalogEntryTrustManifest', () => {
       location === 'entry' ? entry : (manifest.subject as TrustSubject),
       'identifier',
     );
-    const pending = checkCatalogEntryTrustManifest(entry, manifest, optionsFor());
+    const pending = checkEntryEndorsementWithKey(entry, manifest, optionsFor());
     await expect(pending).resolves.toMatchObject({
       status: location === 'entry' ? 'invalid_entry' : 'invalid_manifest',
       error: expect.any(
@@ -985,7 +985,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     if (location === 'subject')
       manifest.subject = new Proxy(manifest.subject as TrustSubject, handler);
     await expect(
-      checkCatalogEntryTrustManifest(input, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(input, manifest, optionsFor()),
     ).rejects.toBe(failure);
   });
   it('rejects calls that do not match the entry artifact representation', async () => {
@@ -993,14 +993,14 @@ describe('checkCatalogEntryTrustManifest', () => {
     const url = urlFixture(bytes);
     const inline = dataFixture(null);
     await expect(
-      checkCatalogEntryTrustManifest(
+      checkEntryEndorsementWithKey(
         url.entry as unknown as CatalogEntryWithData,
         url.manifest,
         optionsFor(),
       ),
     ).rejects.toThrow(TypeError);
     await expect(
-      checkCatalogEntryTrustManifest(
+      checkEntryEndorsementWithKey(
         inline.entry as unknown as CatalogEntryWithUrl,
         bytes,
         inline.manifest,
@@ -1012,7 +1012,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     const bytes = new TextEncoder().encode('test');
     const { entry, manifest } = urlFixture(bytes);
     await expect(
-      checkCatalogEntryTrustManifest(
+      checkEntryEndorsementWithKey(
         entry,
         new Uint8Array(new SharedArrayBuffer(4)),
         manifest,
@@ -1022,7 +1022,7 @@ describe('checkCatalogEntryTrustManifest', () => {
     const detached = bytes.slice();
     structuredClone(detached.buffer, { transfer: [detached.buffer] });
     await expect(
-      checkCatalogEntryTrustManifest(entry, detached, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, detached, manifest, optionsFor()),
     ).rejects.toThrow('bytes must not have a detached ArrayBuffer.');
   });
   it('preserves canonicalization resource errors for inline data', async () => {
@@ -1031,14 +1031,14 @@ describe('checkCatalogEntryTrustManifest', () => {
     for (let depth = 0; depth < 130; depth += 1) data = { nested: data };
     entry.data = data;
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, manifest, optionsFor()),
     ).rejects.toThrow(RangeError);
   });
   it.each([undefined, () => null, Symbol('non-JSON')])('rejects a non-JSON entry field value %s', async (value) => {
     const { entry, manifest } = dataFixture(null);
     Object.defineProperty(entry, 'futureField', { enumerable: true, value });
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, manifest, optionsFor()),
     ).rejects.toThrow(TypeError);
   });
   it('rejects cyclic and overdeep entry metadata outside the artifact', async () => {
@@ -1049,13 +1049,13 @@ describe('checkCatalogEntryTrustManifest', () => {
       configurable: true, enumerable: true, value: cyclic,
     });
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, manifest, optionsFor()),
     ).rejects.toThrow(TypeError);
     let nested: JsonValue = null;
     for (let depth = 0; depth < 130; depth += 1) nested = { nested };
     Object.defineProperty(entry, 'futureField', { value: nested });
     await expect(
-      checkCatalogEntryTrustManifest(entry, manifest, optionsFor()),
+      checkEntryEndorsementWithKey(entry, manifest, optionsFor()),
     ).rejects.toThrow(RangeError);
   });
 });

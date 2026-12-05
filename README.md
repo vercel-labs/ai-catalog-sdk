@@ -132,35 +132,34 @@ To support relative URLs, pass the containing catalog's final response URL as `b
 
 If catalog parsing fails, the result has status `invalid_catalog` and a `CatalogParseError` in `error`. For a URL entry, the result also includes `url`. URL resolution or retrieval failures return `fetch_failed` with `url` and `error`. Malformed entry arguments, entries of another type, and invalid options reject with `TypeError`.
 
-Loading performs ordinary structural parsing, without authoring validation, verification, or automatic traversal. For a URL entry, pass the returned bytes to `checkCatalogEntry(entry, loaded.bytes)` when your application needs artifact and endorsement checks. For an inline entry, use `checkCatalogEntry(entry)` instead. Interpret those reports as described in [Check a catalog entry](#check-a-catalog-entry).
+Loading performs ordinary structural parsing, without authoring validation, verification, or automatic traversal. For a URL entry, pass the returned bytes to `checkEntryEndorsements(entry, loaded.bytes)` when your application needs artifact and endorsement checks. For an inline entry, use `checkEntryEndorsements(entry)` instead. Interpret those reports as described in [Check a catalog entry](#check-a-catalog-entry).
 
-## Check a catalog signature
+## Check a catalog endorsement
 
-`checkCatalogSignature()` checks one catalog snapshot with a public key and expected algorithm selected by the caller:
+`checkCatalogEndorsement()` authenticates a signed catalog snapshot as an endorsement by its declared operator using the `did:web` Catalog Profile:
 
 ```ts
-import { checkCatalogSignature } from 'ai-catalog-sdk';
+import { checkCatalogEndorsement } from 'ai-catalog-sdk';
 
-const result = await checkCatalogSignature(catalog, {
-  publicKey,
-  expectedAlgorithm: 'ES256',
-});
+const result = await checkCatalogEndorsement(catalog);
 
-if (result.status !== 'valid') {
-  throw new Error(`Catalog signature check failed: ${result.status}`);
+if (result.status !== 'passed') {
+  throw new Error(`Catalog endorsement check failed: ${result.status}`);
 }
 ```
 
-A `valid` result means the exact caller-selected key verified the signature over the exact canonical catalog snapshot captured by this invocation. It does not authenticate the key as belonging to the catalog operator, verify entry Trust Manifests or artifacts referenced by URLs, establish freshness, or decide trust. See [Verification utilities](./docs/verification.md) for failure details and the complete boundary.
+A `passed` result means the SDK authenticated `signature.signer` using its current DID document, verified the canonical snapshot signature and time window, and confirmed that `host.identifier` exactly equals that signer. Your application decides which catalog operators it accepts.
+
+The root signature covers nested entries and their signatures as data; it does not independently verify their endorsements or referenced artifacts. Use the entry checks below for those. See [Verification utilities](./docs/verification.md#check-a-catalog-endorsement) for results, controls, and checking a catalog with a supplied key.
 
 ## Check a catalog entry
 
-`checkCatalogEntry()` checks an entry's fields and declared artifact digest, then evaluates each selected Trust Manifest independently. A malformed selected manifest receives `invalid_manifest` without preventing the other manifests from being checked. For the `did-web-v1` profile, it resolves the contributor's current DID document and selects an authorized assertion key:
+`checkEntryEndorsements()` checks an entry's fields and declared artifact digest, then evaluates each selected Trust Manifest independently. A malformed selected manifest receives `invalid_manifest` without preventing the other manifests from being checked. For the `did-web-v1` profile, it resolves the contributor's current DID document and selects an authorized assertion key:
 
 ```ts
-import { checkCatalogEntry } from 'ai-catalog-sdk';
+import { checkEntryEndorsements } from 'ai-catalog-sdk';
 
-const report = await checkCatalogEntry(entryWithUrl, artifactBytes);
+const report = await checkEntryEndorsements(entryWithUrl, artifactBytes);
 
 if (report.status !== 'checked') {
   throw new Error(`Entry check failed: ${report.status}`);
@@ -171,20 +170,20 @@ const publisherEndorsements = report.manifests.filter(
 );
 ```
 
-For an entry with `url`, supply the artifact bytes obtained by your application. For an entry with `data`, call `checkCatalogEntry(entryWithData)`; the SDK canonicalizes the inline artifact with JCS.
+For an entry with `url`, supply the artifact bytes obtained by your application. For an entry with `data`, call `checkEntryEndorsements(entryWithData)`; the SDK canonicalizes the inline artifact with JCS.
 
 `checked` means the requested checks completed. Each attached manifest has its own result in the original array order; manifests excluded by the contributor options receive `not_checked`. The report may contain no manifests or no passing endorsements. A `passed` manifest result authenticates its contributor, matches the signed `identifier`, `type`, and optional `version` to the entry, verifies the artifact digest, and checks its time window. `isPublisherEndorsement: true` additionally establishes the `did:web` Publisher Profile's exact relationship to the entry's `urn:air` namespace. Applications choose which contributors and endorsements they require. See [Verification utilities](./docs/verification.md#check-a-catalog-entry) for filtering, results, and network controls.
 
 A passing manifest reports one `extensionChecks` result for every digest declared in its signed `subject.extensionDigests`. A key absent from that map has no digest declaration in that manifest. Extension failures do not invalidate the artifact endorsement; applications decide which extension matches they require. Use `endorsesExtension(key)` to select passing manifest results with a matching extension digest. See [Check entry extensions](./docs/verification.md#check-entry-extensions) for a publisher-endorsed policy URLs example.
 
-## Check a Trust Manifest with a supplied key
+## Check an entry endorsement with a supplied key
 
-Use `checkCatalogEntryTrustManifest()` when your application supplies the verification key, such as when implementing a different signer profile:
+Use `checkEntryEndorsementWithKey()` when your application supplies the verification key, such as when implementing a different signer profile:
 
 ```ts
-import { checkCatalogEntryTrustManifest } from 'ai-catalog-sdk';
+import { checkEntryEndorsementWithKey } from 'ai-catalog-sdk';
 
-const result = await checkCatalogEntryTrustManifest(
+const result = await checkEntryEndorsementWithKey(
   entryWithUrl,
   artifactBytes,
   manifest,
@@ -192,7 +191,7 @@ const result = await checkCatalogEntryTrustManifest(
 );
 ```
 
-For an entry with `data`, omit `artifactBytes`. The function validates the entry's fields and the explicit manifest, ignoring the entry's attached `trustManifests`. A `passed` result means the manifest's structure, signature, artifact correspondence, and time window pass the supplied-key endorsement checks. The caller is responsible for selecting and applying the signer profile and authenticating and authorizing the key; the function performs no network requests. See [Verification utilities](./docs/verification.md#check-a-trust-manifest-with-a-supplied-key) for details.
+For an entry with `data`, omit `artifactBytes`. The function validates the entry's fields and the explicit manifest, ignoring the entry's attached `trustManifests`. A `passed` result means the manifest's structure, signature, artifact correspondence, and time window pass the supplied-key endorsement checks. The caller is responsible for selecting and applying the signer profile and authenticating and authorizing the key; the function performs no network requests. See [Verification utilities](./docs/verification.md#check-an-entry-endorsement-with-a-supplied-key) for details.
 
 A passing result includes the same per-extension results in `extensionChecks`.
 
@@ -281,9 +280,10 @@ The `ai-catalog-sdk` entry point provides the same APIs in Node.js and browsers.
 | Parse one catalog entry from an existing JSON value | `parseCatalogEntry()` or `safeParseCatalogEntry()` | `ai-catalog-sdk` |
 | Discover a catalog from a website URL | `discoverCatalog()` | `ai-catalog-sdk` |
 | Load the catalog represented by an entry | `loadCatalogFromEntry()` | `ai-catalog-sdk` |
-| Check a catalog signature with a supplied public key | `checkCatalogSignature()` | `ai-catalog-sdk` |
-| Check an entry and its selected endorsements | `checkCatalogEntry()` | `ai-catalog-sdk` |
-| Check one explicit Trust Manifest against an entry with a supplied public key | `checkCatalogEntryTrustManifest()` | `ai-catalog-sdk` |
+| Authenticate a catalog endorsement by its declared operator | `checkCatalogEndorsement()` | `ai-catalog-sdk` |
+| Check a catalog endorsement with a supplied public key | `checkCatalogEndorsementWithKey()` | `ai-catalog-sdk` |
+| Check an entry and its selected endorsements | `checkEntryEndorsements()` | `ai-catalog-sdk` |
+| Check one explicit Trust Manifest against an entry with a supplied public key | `checkEntryEndorsementWithKey()` | `ai-catalog-sdk` |
 | Validate an assembled catalog before serialization | `assertValidCatalog()` | `ai-catalog-sdk` |
 | Compose structural validation with Zod | `aiCatalogSchema`, `catalogEntrySchema`, or `trustManifestSchema` | `ai-catalog-sdk/zod` |
 | Use JSON Schema in TypeScript or JavaScript | `aiCatalogJsonSchema` | `ai-catalog-sdk/json-schema` |
@@ -293,13 +293,14 @@ The `parse*` functions throw `CatalogParseError` when input is invalid. The matc
 
 ## Use lower-level verification utilities
 
-Use the individual utilities when the composed catalog-entry check does not fit your workflow:
+Use these utilities when you need direct control over signature payloads, keys, or digests:
 
 | API | Use it for | Important boundary |
 | --- | --- | --- |
 | `canonicalizeJsonValueToBytes()` | Encoding a logical JSON value as RFC 8785 JCS UTF-8 bytes | Accepts an already-materialized JSON value, not JSON source text |
 | `createCatalogSignaturePayload()` | Creating the canonical detached-JWS payload for an AI Catalog | Does not validate the catalog, construct or verify a JWS, fetch URL artifacts, or establish trust |
 | `createTrustManifestSignaturePayload()` | Creating the canonical detached-JWS payload for a Trust Manifest | Does not validate the manifest, construct or verify a JWS, or establish trust |
+| `checkCatalogSignature()` | Checking a catalog snapshot with one caller-selected public key and expected algorithm | Currently supports ES256; does not validate catalog structure, authenticate the operator, or check time acceptance |
 | `checkTrustManifestSignature()` | Checking a manifest snapshot with one caller-selected public key and expected algorithm | Currently supports ES256; does not check the subject digest, identity, freshness, or trust |
 | `checkDigest()` | Comparing exact bytes or JCS-canonicalized JSON with a declared digest | Currently supports `sha256`, `sha384`, and `sha512` |
 
