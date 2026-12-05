@@ -146,10 +146,22 @@ const noExposeManifest = await sdk.signTrustManifest({
   ({ payload, typ }) => makeJws(payload, typ, 'did:web:no-expose.publisher.example'),
   { issuedAt: '2026-11-19T00:00:00Z' });
 const catalog = {
-  specVersion: '0.9', entries: [entry],
+  specVersion: '0.9', host: { displayName: 'Publisher', identifier: signer }, entries: [entry],
   signature: { signer, profile: 'did-web-v1', issuedAt: '2026-11-19T00:00:00Z' },
 };
 catalog.signature.jws = makeJws(sdk.createCatalogSignaturePayload(catalog), 'ai-catalog+jws').replace(/\.[^.]+\./, '..');
+function signedCatalog(input) {
+  return { ...input, signature: { ...input.signature,
+    jws: makeJws(sdk.createCatalogSignaturePayload(input), 'ai-catalog+jws').replace(/\.[^.]+\./, '..'),
+  } };
+}
+const withoutHost = { ...catalog };
+delete withoutHost.host;
+const missingOperatorCatalog = signedCatalog(withoutHost);
+const mismatchedOperatorCatalog = signedCatalog({ ...catalog, host: { ...catalog.host, identifier: 'did:web:Publisher.example' } });
+const expiredCatalog = signedCatalog({ ...withoutHost,
+  signature: { ...catalog.signature, expiresAt: '2026-11-20T00:00:00Z' },
+});
 const publicKey = keys.publicKey.export({ format: 'jwk' });
 const did = {
   id: signer,
@@ -217,7 +229,9 @@ function listen(server) {
 let finish;
 const completion = new Promise((resolveCompletion) => { finish = resolveCompletion; });
 const fixture = {
-  json, bytes, entry, manifest, extensionEntry, extensionManifest, selectedManifest, noExposeManifest, catalog, publicKey, privateKey: keys.privateKey.export({ format: 'jwk' }),
+  json, bytes, entry, manifest, extensionEntry, extensionManifest, selectedManifest, noExposeManifest, catalog,
+  missingOperatorCatalog, mismatchedOperatorCatalog, expiredCatalog,
+  publicKey, privateKey: keys.privateKey.export({ format: 'jwk' }),
   canonical: Array.from(canonical),
   digests: Object.fromEntries(['sha256', 'sha384', 'sha512'].map((algorithm) => [algorithm, {
     bytes: independentDigest(Buffer.from(bytes), algorithm), json: independentDigest(canonical, algorithm),
@@ -318,7 +332,7 @@ try {
   assert.deepEqual(await sdk.checkTrustManifestSignature(result.browserManifest, {
     publicKey: nodeKey, expectedAlgorithm: 'ES256',
   }), { status: 'valid' });
-  const browserManifestReport = await sdk.checkCatalogEntryTrustManifest(extensionEntry, result.browserManifest, {
+  const browserManifestReport = await sdk.checkEntryEndorsementWithKey(extensionEntry, result.browserManifest, {
     publicKey: nodeKey, expectedAlgorithm: 'ES256', nowMs: Date.parse('2026-11-20T12:00:00Z'),
   });
   assert.equal(browserManifestReport.status, 'passed');

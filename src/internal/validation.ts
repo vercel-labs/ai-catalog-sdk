@@ -213,6 +213,18 @@ export function validateTrustManifest(
   return collector.finish(CatalogValidationError);
 }
 
+export function validateCatalogSignature(
+  catalog: AICatalog,
+): CatalogValidationError | undefined {
+  const collector = new IssueCollector();
+  validateSignatureMetadata(catalog.signature, ['signature'], collector);
+  const payloadIssue = validateSignedPayload(
+    catalog as unknown as Record<string, JsonValue>,
+  );
+  if (payloadIssue !== undefined) collector.add(payloadIssue);
+  return collector.finish(CatalogValidationError);
+}
+
 function validateEntryUniqueness(
   entries: readonly CatalogEntry[],
   collector: IssueCollector,

@@ -15,10 +15,10 @@ import { IssuerCheckError } from '../src/internal/publisher-profile.js';
 import { resolveDidWeb } from '../src/internal/did-web.js';
 import {
   canonicalizeJsonValueToBytes,
-  checkCatalogEntry,
+  checkEntryEndorsements,
   createTrustManifestSignaturePayload,
   DigestAlgorithmUnavailableError,
-  type CatalogEntryCheckOptions,
+  type EntryEndorsementsCheckOptions,
   type DigestAlgorithm,
 } from '../src/verification.js';
 
@@ -142,9 +142,9 @@ function entryWithRawManifests(manifests: unknown[]): CatalogEntryWithUrl {
 
 async function statuses(
   entry = entryFor(),
-  options?: CatalogEntryCheckOptions,
+  options?: EntryEndorsementsCheckOptions,
 ) {
-  const report = await checkCatalogEntry(entry, artifact, options);
+  const report = await checkEntryEndorsements(entry, artifact, options);
   expect(report.status).toBe('checked');
   if (report.status !== 'checked') throw new Error('Expected completed report');
   return report.manifests;
@@ -155,7 +155,7 @@ beforeEach(() => {
   resolver.mockImplementation(async (identity) => documentFor(identity));
 });
 
-describe('checkCatalogEntry', () => {
+describe('checkEntryEndorsements', () => {
   it('authenticates publisher and independent contributions with separate publisher evidence', async () => {
     const reports = await statuses(
       entryFor([manifestFor(), manifestFor(assessor)]),
@@ -330,7 +330,7 @@ describe('checkCatalogEntry', () => {
       return digestBackend(algorithm, data);
     });
     try {
-      const rejected = checkCatalogEntry(entry, artifact);
+      const rejected = checkEntryEndorsements(entry, artifact);
       await expect(rejected).rejects.toBeInstanceOf(DigestAlgorithmUnavailableError);
       await expect(rejected).rejects.toMatchObject({ algorithm: 'sha384', cause });
       fail = false;
@@ -418,7 +418,7 @@ describe('checkCatalogEntry', () => {
     const capturedManifest = structuredClone(manifest);
     const entry = entryFor([manifest]);
     entry.extensions = { [key]: value };
-    const pending = checkCatalogEntry(entry, artifact);
+    const pending = checkEntryEndorsements(entry, artifact);
     value.nested[0] = { enabled: false };
     value.privacyPolicyUrl = 'https://example.com/changed';
     entry.extensions = {};
@@ -525,7 +525,7 @@ describe('checkCatalogEntry', () => {
       return result;
     });
     try {
-      await expect(checkCatalogEntry(entry, artifact, { signal: controller.signal })).rejects.toBe(reason);
+      await expect(checkEntryEndorsements(entry, artifact, { signal: controller.signal })).rejects.toBe(reason);
     } finally {
       digestCall.mockRestore();
     }
@@ -545,7 +545,7 @@ describe('checkCatalogEntry', () => {
       data,
       trustManifests: [manifest],
     };
-    await expect(checkCatalogEntry(entry)).resolves.toMatchObject({
+    await expect(checkEntryEndorsements(entry)).resolves.toMatchObject({
       status: 'checked',
       manifests: [{ status: 'passed' }],
     });
@@ -557,7 +557,7 @@ describe('checkCatalogEntry', () => {
       if (trustManifests === undefined) delete entry.trustManifests;
       else entry.trustManifests = trustManifests;
       delete entry.digest;
-      await expect(checkCatalogEntry(entry, artifact)).resolves.toEqual({
+      await expect(checkEntryEndorsements(entry, artifact)).resolves.toEqual({
         status: 'checked',
         manifests: [],
       });
@@ -582,7 +582,7 @@ describe('checkCatalogEntry', () => {
       manifestFor(),
     ];
     const entry = entryWithRawManifests(manifests);
-    const report = await checkCatalogEntry(entry, artifact, {
+    const report = await checkEntryEndorsements(entry, artifact, {
       contributors: [],
     });
     expect(report).toEqual({
@@ -631,7 +631,7 @@ describe('checkCatalogEntry', () => {
     ['entry metadata', { updatedAt: 42 }],
     ['manifest collection', { trustManifests: {} }],
   ])('keeps malformed %s an entry-level failure', async (_name, fields) => {
-    const report = await checkCatalogEntry(
+    const report = await checkEntryEndorsements(
       { ...entryFor(), ...fields } as CatalogEntryWithUrl,
       artifact,
       { contributors: [] },
@@ -644,7 +644,7 @@ describe('checkCatalogEntry', () => {
 
   it('checks the declared artifact digest even when no manifests are selected', async () => {
     await expect(
-      checkCatalogEntry(entryFor(), new Uint8Array([4]), { contributors: [] }),
+      checkEntryEndorsements(entryFor(), new Uint8Array([4]), { contributors: [] }),
     ).resolves.toEqual({
       status: 'artifact_digest_mismatch',
     });
@@ -653,7 +653,7 @@ describe('checkCatalogEntry', () => {
 
   it('reports a shared artifact failure before a malformed manifest', async () => {
     await expect(
-      checkCatalogEntry(entryWithRawManifests([null]), new Uint8Array([4])),
+      checkEntryEndorsements(entryWithRawManifests([null]), new Uint8Array([4])),
     ).resolves.toEqual({ status: 'artifact_digest_mismatch' });
     expect(resolver).not.toHaveBeenCalled();
   });
@@ -819,7 +819,7 @@ describe('checkCatalogEntry', () => {
   ])('reports the entry digest failure for %s before manifest checks', async (digest, expected) => {
     const entry = { ...entryFor([]), digest };
     await expect(
-      checkCatalogEntry(entry, artifact, { contributors: [] }),
+      checkEntryEndorsements(entry, artifact, { contributors: [] }),
     ).resolves.toEqual(expected);
     expect(resolver).not.toHaveBeenCalled();
   });
@@ -831,7 +831,7 @@ describe('checkCatalogEntry', () => {
       manifestFor(),
       { contributor: publisher, extensions: { 'example.com': true } },
     ]);
-    const cases: [CatalogEntryCheckOptions, string[], string[]][] = [
+    const cases: [EntryEndorsementsCheckOptions, string[], string[]][] = [
       [{ contributors: [] }, ['not_checked', 'not_checked', 'not_checked', 'not_checked'], []],
       [{ contributors: [assessor] }, ['not_checked', 'passed', 'not_checked', 'not_checked'], [assessor]],
       [
@@ -889,7 +889,7 @@ describe('checkCatalogEntry', () => {
   it('publisher-only selection does not require a publisher manifest to exist', async () => {
     const manifest = manifestFor(assessor);
     await expect(
-      checkCatalogEntry(entryFor([manifest]), artifact, {
+      checkEntryEndorsements(entryFor([manifest]), artifact, {
         contributors: [],
         alwaysCheckPublisherManifests: true,
       }),
@@ -921,7 +921,7 @@ describe('checkCatalogEntry', () => {
     ).toMatchObject([{ status: 'passed', isPublisherEndorsement: false }]);
     resolver.mockClear();
     await expect(
-      checkCatalogEntry(entry, artifact, {
+      checkEntryEndorsements(entry, artifact, {
         contributors: [],
         alwaysCheckPublisherManifests: true,
       }),
@@ -997,7 +997,7 @@ describe('checkCatalogEntry', () => {
   it('rejects unexpected resolver failures', async () => {
     const error = new Error('Backend failure');
     resolver.mockRejectedValue(error);
-    await expect(checkCatalogEntry(entryFor(), artifact)).rejects.toBe(error);
+    await expect(checkEntryEndorsements(entryFor(), artifact)).rejects.toBe(error);
   });
 
   it('does not authenticate an assertion key removed from the current DID document', async () => {
@@ -1100,7 +1100,7 @@ describe('checkCatalogEntry', () => {
         expiresAt: '2026-01-01T00:00:00Z',
       }),
     ]);
-    await expect(checkCatalogEntry(entry, artifact)).resolves.toMatchObject({
+    await expect(checkEntryEndorsements(entry, artifact)).resolves.toMatchObject({
       status: 'checked',
       manifests: [{ status: 'invalid_manifest', error: expect.any(CatalogValidationError) }],
     });
@@ -1122,7 +1122,7 @@ describe('checkCatalogEntry', () => {
       maxResponseBytes: 789_012,
     };
     resolver.mockResolvedValue(documentFor());
-    const pending = checkCatalogEntry(entry, bytes, options);
+    const pending = checkEntryEndorsements(entry, bytes, options);
     entry.identifier = 'mutated';
     const manifest = entry.trustManifests?.[0];
     if (!manifest?.signature) throw new Error('Expected signed manifest');
@@ -1155,7 +1155,7 @@ describe('checkCatalogEntry', () => {
     const manifests = [manifestFor(), malformed, excluded, null];
     const captured = structuredClone(manifests);
     resolver.mockResolvedValue(documentFor());
-    const pending = checkCatalogEntry(entryWithRawManifests(manifests), artifact, {
+    const pending = checkEntryEndorsements(entryWithRawManifests(manifests), artifact, {
       contributors: [publisher, assessor],
     });
     malformed.contributor = publisher;
@@ -1191,7 +1191,7 @@ describe('checkCatalogEntry', () => {
       return value;
     }, RangeError],
   ])('rejects an excluded %s before resolving a selected publisher', async (_name, createValue, errorType) => {
-    await expect(checkCatalogEntry(
+    await expect(checkEntryEndorsements(
       entryWithRawManifests([manifestFor(), createValue()]),
       artifact,
       { contributors: [publisher] },
@@ -1202,7 +1202,7 @@ describe('checkCatalogEntry', () => {
   it('rejects excluded accessors without running caller code', async () => {
     const read = vi.fn(() => { throw new Error('must not inspect'); });
     const accessor = Object.defineProperty({}, 'contributor', { enumerable: true, get: read });
-    await expect(checkCatalogEntry(
+    await expect(checkEntryEndorsements(
       entryWithRawManifests([manifestFor(), accessor]),
       artifact,
       { contributors: [publisher] },
@@ -1216,7 +1216,7 @@ describe('checkCatalogEntry', () => {
     const controller = new AbortController();
     controller.abort(reason);
     await expect(
-      checkCatalogEntry(entryFor(), artifact, { signal: controller.signal }),
+      checkEntryEndorsements(entryFor(), artifact, { signal: controller.signal }),
     ).rejects.toBe(reason);
     expect(resolver).not.toHaveBeenCalled();
     const inFlight = new AbortController();
@@ -1225,7 +1225,7 @@ describe('checkCatalogEntry', () => {
       return documentFor();
     });
     await expect(
-      checkCatalogEntry(entryFor(), artifact, { signal: inFlight.signal }),
+      checkEntryEndorsements(entryFor(), artifact, { signal: inFlight.signal }),
     ).rejects.toBe(reason);
   });
 
@@ -1251,10 +1251,10 @@ describe('checkCatalogEntry', () => {
     { contributors: [4] },
   ])('rejects invalid options: %j', async (options) => {
     await expect(
-      checkCatalogEntry(
+      checkEntryEndorsements(
         entryFor(),
         artifact,
-        options as CatalogEntryCheckOptions,
+        options as EntryEndorsementsCheckOptions,
       ),
     ).rejects.toBeInstanceOf(TypeError);
   });
@@ -1266,7 +1266,7 @@ describe('checkCatalogEntry', () => {
       url: 'https://example.com/a',
       extensions: { 'example.com': '\ud800' },
     };
-    await expect(checkCatalogEntry(entry, artifact)).resolves.toEqual({
+    await expect(checkEntryEndorsements(entry, artifact)).resolves.toEqual({
       status: 'checked',
       manifests: [],
     });
@@ -1274,28 +1274,28 @@ describe('checkCatalogEntry', () => {
 
   it('reports missing artifact representations as structural failures', async () => {
     await expect(
-      checkCatalogEntry({ identifier, type } as CatalogEntryWithData),
+      checkEntryEndorsements({ identifier, type } as CatalogEntryWithData),
     ).resolves.toMatchObject({ status: 'invalid_entry', error: expect.any(CatalogParseError) });
   });
 
   it('reports both artifact representations as structural failures through either overload', async () => {
     const entry = { ...entryFor(), data: null };
     await expect(
-      checkCatalogEntry(entry as unknown as CatalogEntryWithData),
+      checkEntryEndorsements(entry as unknown as CatalogEntryWithData),
     ).resolves.toMatchObject({ status: 'invalid_entry', error: expect.any(CatalogParseError) });
     await expect(
-      checkCatalogEntry(entry as unknown as CatalogEntryWithUrl, artifact),
+      checkEntryEndorsements(entry as unknown as CatalogEntryWithUrl, artifact),
     ).resolves.toMatchObject({ status: 'invalid_entry', error: expect.any(CatalogParseError) });
     expect(resolver).not.toHaveBeenCalled();
   });
 
   it('rejects overloads for the opposite unambiguous artifact representation', async () => {
     await expect(
-      checkCatalogEntry(entryFor() as unknown as CatalogEntryWithData),
+      checkEntryEndorsements(entryFor() as unknown as CatalogEntryWithData),
     ).rejects.toBeInstanceOf(TypeError);
     const inline = { identifier, type, data: null };
     await expect(
-      checkCatalogEntry(inline as unknown as CatalogEntryWithUrl, artifact),
+      checkEntryEndorsements(inline as unknown as CatalogEntryWithUrl, artifact),
     ).rejects.toBeInstanceOf(TypeError);
     expect(resolver).not.toHaveBeenCalled();
   });
